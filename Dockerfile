@@ -16,14 +16,14 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-# 用前端构建产物覆盖 web/static（go:embed 打包进二进制）
-COPY --from=fe /static web/static
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
     -ldflags "-s -w -X main.version=${VERSION}" \
     -o /cf-dns-select .
 
 # ---- 运行阶段 ----
 FROM alpine:3.20
+
+RUN apk add --no-cache ca-certificates tzdata && \
     addgroup -S -g 1000 dsa && adduser -S -u 1000 -G dsa dsa
 
 WORKDIR /app
