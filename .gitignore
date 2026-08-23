@@ -7,3 +7,6 @@ Releases
 data/
 config.json
 .DS_Store
+
+# 前端
+web/ui/node_modules/

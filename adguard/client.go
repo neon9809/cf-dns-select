@@ -3,10 +3,12 @@ package adguard
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 )
@@ -37,6 +39,25 @@ type RewriteEntry struct {
 	Enabled bool   `json:"enabled"`
 }
 
+// APIError 类型化的 AdGuard API 错误，携带 HTTP 状态码。
+// 用于重试逻辑精确区分 4xx（不重试）与网络错误/5xx（重试）。
+type APIError struct {
+	Method     string
+	Path       string
+	StatusCode int
+	Body       string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("adguard api %s %s: HTTP %d: %s", e.Method, e.Path, e.StatusCode, strings.TrimSpace(e.Body))
+}
+
+// IsClientError 判断 err 是否为 4xx 客户端错误（凭据错误、参数错误等，重试无意义）。
+func IsClientError(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode >= 400 && apiErr.StatusCode < 500
+}
+
 // do 发送一个带 Basic Auth 的请求到 AdGuard Home 控制接口。
 func (c *Client) do(method, path string, body any) ([]byte, error) {
 	var reader io.Reader
@@ -64,7 +85,7 @@ func (c *Client) do(method, path string, body any) ([]byte, error) {
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return data, fmt.Errorf("adguard api %s %s: HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(data)))
+		return data, &APIError{Method: method, Path: path, StatusCode: resp.StatusCode, Body: string(data)}
 	}
 	return data, nil
 }
@@ -85,7 +106,7 @@ func (c *Client) doWithRetry(method, path string, body any, attempts int) ([]byt
 		}
 		lastErr = err
 		// 4xx 客户端错误不重试（凭据错误、参数错误重试无意义）
-		if strings.Contains(err.Error(), "HTTP 4") {
+		if IsClientError(err) {
 			return nil, err
 		}
 	}
@@ -105,68 +126,51 @@ func (c *Client) ListRewrites() ([]RewriteEntry, error) {
 	return list, nil
 }
 
-// SetRewrite 将 domain 的重写设置为 answer：
-//   - 已存在相同且启用的条目 → 无操作（并清理多余重复条目）；
-//   - 存在旧条目 → 优先用 PUT /control/rewrite/update 原子更新（无空窗），
-//     更新失败（如旧版本 AGH 不支持该 API）时回退为"删旧加新"；
-//   - 同域名存在多条旧条目时全部清理，避免残留生效。
-func (c *Client) SetRewrite(domain, answer string) error {
+// SyncStats 记录一次 SyncRewrites 的操作统计。
+type SyncStats struct {
+	Written int // 新增或更新的条目数
+	Removed int // 清理的过期条目数
+}
+
+// SyncRewrites 把实例的重写表完全重置为期望集合 want（域名 → 允许的答案 IP 集合）：
+// 先清空全部现有重写记录，再逐条写入期望集合。
+// 注意：清空的是整张重写表，实例上非本工具管理的重写规则也会被删除。
+func (c *Client) SyncRewrites(want map[string]map[string]bool) (SyncStats, error) {
+	var stats SyncStats
+
 	list, err := c.ListRewrites()
 	if err != nil {
-		return fmt.Errorf("获取重写列表失败: %w", err)
+		return stats, fmt.Errorf("获取重写列表失败: %w", err)
 	}
 
-	// 收集同域名的全部旧条目
-	var olds []RewriteEntry
+	// 1. 清空现有重写表
 	for _, ent := range list {
-		if ent.Domain == domain {
-			olds = append(olds, ent)
+		if err := c.RemoveRewriteEntry(ent); err != nil {
+			return stats, fmt.Errorf("清空重写规则失败 (%s -> %s): %w", ent.Domain, ent.Answer, err)
 		}
+		stats.Removed++
 	}
 
-	// 无旧条目：直接添加
-	if len(olds) == 0 {
-		return c.addRewrite(domain, answer)
+	// 2. 全量写入期望集合（排序保证顺序确定）
+	domains := make([]string, 0, len(want))
+	for d := range want {
+		domains = append(domains, d)
 	}
-
-	// 已是最新（存在一条完全一致且启用的条目）
-	for _, ent := range olds {
-		if ent.Answer == answer && ent.Enabled {
-			for _, other := range olds {
-				if other.Answer != answer {
-					if err := c.deleteRewrite(other); err != nil {
-						return fmt.Errorf("清理重复重写规则失败 (%s -> %s): %w", other.Domain, other.Answer, err)
-					}
-				}
+	sort.Strings(domains)
+	for _, d := range domains {
+		answers := make([]string, 0, len(want[d]))
+		for a := range want[d] {
+			answers = append(answers, a)
+		}
+		sort.Strings(answers)
+		for _, a := range answers {
+			if err := c.addRewrite(d, a); err != nil {
+				return stats, err
 			}
-			return nil
+			stats.Written++
 		}
 	}
-
-	// 更新第一条旧条目：优先 PUT update（原子，无空窗）
-	target := olds[0]
-	_, err = c.doWithRetry(http.MethodPut, "/control/rewrite/update", struct {
-		Target RewriteEntry `json:"target"`
-		Update RewriteEntry `json:"update"`
-	}{
-		Target: target,
-		Update: RewriteEntry{Domain: domain, Answer: answer, Enabled: true},
-	}, 3)
-	if err != nil {
-		// 回退：删旧加新（兼容旧版 AGH）
-		if derr := c.deleteRewrite(target); derr != nil {
-			return fmt.Errorf("更新重写失败且删除旧条目也失败: update=%v, delete=%v", err, derr)
-		}
-		return c.addRewrite(domain, answer)
-	}
-
-	// 清理剩余重复条目
-	for _, other := range olds[1:] {
-		if err := c.deleteRewrite(other); err != nil {
-			return fmt.Errorf("清理重复重写规则失败 (%s -> %s): %w", other.Domain, other.Answer, err)
-		}
-	}
-	return nil
+	return stats, nil
 }
 
 // addRewrite 添加一条重写规则。
@@ -177,8 +181,8 @@ func (c *Client) addRewrite(domain, answer string) error {
 	return nil
 }
 
-// deleteRewrite 删除一条重写规则。
-func (c *Client) deleteRewrite(ent RewriteEntry) error {
+// RemoveRewriteEntry 删除一条指定的重写规则。
+func (c *Client) RemoveRewriteEntry(ent RewriteEntry) error {
 	if _, err := c.doWithRetry(http.MethodPost, "/control/rewrite/delete", ent, 3); err != nil {
 		return fmt.Errorf("删除重写规则失败 (%s -> %s): %w", ent.Domain, ent.Answer, err)
 	}
@@ -193,7 +197,7 @@ func (c *Client) RemoveRewrite(domain string) error {
 	}
 	for _, ent := range list {
 		if ent.Domain == domain {
-			if err := c.deleteRewrite(ent); err != nil {
+			if err := c.RemoveRewriteEntry(ent); err != nil {
 				return err
 			}
 		}

@@ -20,7 +20,6 @@ var (
 	TestAll = false
 	// IPFile is the filename of IP Rangs
 	IPFile = defaultInputFile
-	IPText string
 )
 
 // InitRandSeed 兼容保留：Go 1.20+ 全局 rand 已自动随机播种，无需手动 Seed。
@@ -34,7 +33,8 @@ func randIPEndWith(num byte) byte {
 	if num == 0 { // 对于 /32 这种单独的 IP
 		return byte(0)
 	}
-	return byte(rand.Intn(int(num)))
+	// P2-6：原实现 Intn(num) 覆盖 0~num-1，末段为 255 的 IP 永不被采样
+	return byte(rand.Intn(int(num) + 1))
 }
 
 type IPRanges struct {
@@ -113,7 +113,7 @@ func (r *IPRanges) chooseIPv4() error {
 	if r.mask == "/32" { // 单个 IP 则无需随机，直接加入自身即可
 		return r.addIP(r.firstIP)
 	}
-	minIP, hosts := r.getIPRange()   // 返回第四段 IP 的最小值及可用数目
+	minIP, hosts := r.getIPRange()    // 返回第四段 IP 的最小值及可用数目
 	for r.ipNet.Contains(r.firstIP) { // 只要该 IP 没有超出 IP 网段范围，就继续循环随机
 		if TestAll { // 如果是测速全部 IP
 			for i := 0; i <= int(hosts); i++ { // 遍历 IP 最后一段最小值到最大值
@@ -167,55 +167,34 @@ func (r *IPRanges) chooseIPv6() error {
 func loadIPRanges() ([]*net.IPAddr, error) {
 	ranges := newIPRanges()
 	var err error
-	if IPText != "" { // 从参数中获取 IP 段数据
-		IPs := strings.Split(IPText, ",") // 以逗号分隔为数组并循环遍历
-		for _, IP := range IPs {
-			IP = strings.TrimSpace(IP) // 去除首尾的空白字符（空格、制表符、换行符等）
-			if IP == "" {              // 跳过空的（即开头、结尾或连续多个 ,, 的情况）
-				continue
-			}
-			if err = ranges.parseCIDR(IP); err != nil { // 解析 IP 段，获得 IP、IP 范围、子网掩码
-				return nil, err
-			}
-			if isIPv4(IP) { // 生成要测速的所有 IPv4 / IPv6 地址（单个/随机/全部）
-				err = ranges.chooseIPv4()
-			} else {
-				err = ranges.chooseIPv6()
-			}
-			if err != nil {
-				return nil, err
-			}
+	if IPFile == "" {
+		IPFile = defaultInputFile
+	}
+	file, err := os.Open(IPFile)
+	if err != nil {
+		return nil, fmt.Errorf("打开 IP 段文件 %q 失败: %w", IPFile, err)
+	}
+	defer file.Close()
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() { // 循环遍历文件每一行
+		line := strings.TrimSpace(scanner.Text())       // 去除首尾的空白字符（空格、制表符、换行符等）
+		if line == "" || strings.HasPrefix(line, "#") { // 跳过空行与注释行
+			continue
 		}
-	} else { // 从文件中获取 IP 段数据
-		if IPFile == "" {
-			IPFile = defaultInputFile
+		if err = ranges.parseCIDR(line); err != nil { // 解析 IP 段，获得 IP、IP 范围、子网掩码
+			return nil, err
 		}
-		file, err := os.Open(IPFile)
+		if isIPv4(line) { // 生成要测速的所有 IPv4 / IPv6 地址（单个/随机/全部）
+			err = ranges.chooseIPv4()
+		} else {
+			err = ranges.chooseIPv6()
+		}
 		if err != nil {
-			return nil, fmt.Errorf("打开 IP 段文件 %q 失败: %w", IPFile, err)
+			return nil, err
 		}
-		defer file.Close()
-		scanner := bufio.NewScanner(file)
-		for scanner.Scan() { // 循环遍历文件每一行
-			line := strings.TrimSpace(scanner.Text()) // 去除首尾的空白字符（空格、制表符、换行符等）
-			if line == "" || strings.HasPrefix(line, "#") { // 跳过空行与注释行
-				continue
-			}
-			if err = ranges.parseCIDR(line); err != nil { // 解析 IP 段，获得 IP、IP 范围、子网掩码
-				return nil, err
-			}
-			if isIPv4(line) { // 生成要测速的所有 IPv4 / IPv6 地址（单个/随机/全部）
-				err = ranges.chooseIPv4()
-			} else {
-				err = ranges.chooseIPv6()
-			}
-			if err != nil {
-				return nil, err
-			}
-		}
-		if err := scanner.Err(); err != nil {
-			return nil, fmt.Errorf("读取 IP 段文件 %q 失败: %w", IPFile, err)
-		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("读取 IP 段文件 %q 失败: %w", IPFile, err)
 	}
 	return ranges.ips, nil
 }

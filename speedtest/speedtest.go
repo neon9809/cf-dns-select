@@ -18,6 +18,27 @@ import (
 // runMu 保证同一时刻只有一个测速在执行（保护上游全局变量）。
 var runMu sync.Mutex
 
+// onProgress 当次 Run 的进度回调（runMu 保护下串行使用）。
+var onProgress ProgressFunc
+
+// makeProgress 把上游阶段标识转为带中文描述的结构化进度。
+func makeProgress(phase, detail string, current, total int) Progress {
+	labels := map[string]string{
+		"loading":  "加载 IP 段",
+		"ping":     "延迟测速中",
+		"download": "下载测速中",
+		"writing":  "写入 AdGuard 重写规则",
+		"done":     "完成",
+	}
+	return Progress{
+		Phase:      phase,
+		PhaseLabel: labels[phase],
+		Current:    current,
+		Total:      total,
+		Detail:     detail,
+	}
+}
+
 // Options 一次测速的全部参数。
 type Options struct {
 	IPFile          string
@@ -34,6 +55,18 @@ type Options struct {
 	URL             string // 测速地址（httping/下载测速用），空则使用默认
 }
 
+// Progress 描述一次测速的实时进度。
+type Progress struct {
+	Phase      string `json:"phase"`            // 阶段：loading / ping / download / writing / done
+	PhaseLabel string `json:"phase_label"`      // 阶段的中文描述
+	Current    int    `json:"current"`          // 已完成数量
+	Total      int    `json:"total"`            // 总数量
+	Detail     string `json:"detail,omitempty"` // 当前正在处理的地址等细节
+}
+
+// ProgressFunc 进度回调。并发调用方需自行保证安全。
+type ProgressFunc func(Progress)
+
 // Result 单个 IP 的测速结果。
 type Result struct {
 	IP        string  `json:"ip"`
@@ -46,7 +79,8 @@ type Result struct {
 }
 
 // Run 执行一次完整测速，返回按最快排序的结果列表。
-func Run(opt Options) ([]Result, error) {
+// onProgress 可为 nil；非 nil 时接收实时进度（阶段、当前正在测试的地址等）。
+func Run(opt Options, onProgress ProgressFunc) ([]Result, error) {
 	runMu.Lock()
 	defer runMu.Unlock()
 
@@ -70,6 +104,13 @@ func Run(opt Options) ([]Result, error) {
 	if task.IPFile == "" {
 		task.IPFile = "ip.txt"
 	}
+	// 地区库初始化（首次加载）；配置地区过滤时确保库路径就绪
+	task.InitColoIPDB()
+	defer func() {
+		if err := task.ColoIPDB.Save(); err != nil {
+			fmt.Printf("[警告] 地区库保存失败: %v\n", err)
+		}
+	}()
 	task.TestAll = opt.TestAll
 	task.Disable = opt.DisableDownload
 	task.TestCount = opt.TestCount
@@ -77,8 +118,9 @@ func Run(opt Options) ([]Result, error) {
 		task.TestCount = 10
 	}
 	task.MinSpeed = opt.MinSpeedMBps
-	if opt.URL != "" {
-		task.URL = opt.URL
+	task.URL = opt.URL
+	if task.URL == "" { // P2-8：未配置自定义测速地址时回退默认，避免复用上一轮的残留 URL
+		task.URL = task.DefaultURL
 	}
 
 	if opt.MaxDelayMs > 0 {
@@ -88,8 +130,14 @@ func Run(opt Options) ([]Result, error) {
 	}
 	utils.InputMinDelay = 0
 	utils.InputMaxLossRate = 1.0
-	utils.PrintNum = 0 // 不打印结果表格，结果通过返回值交给 dashboard
-	utils.Output = ""  // 不写 result.csv（dashboard 自己展示）
+
+	// 注册进度钩子：把上游进度条事件转成结构化 Progress 推给调用方
+	if onProgress != nil {
+		defer func() { utils.ProgressHook = nil }()
+		utils.ProgressHook = func(phase, detail string, current, total int) {
+			onProgress(makeProgress(phase, detail, current, total))
+		}
+	}
 
 	pingData, err := task.NewPing()
 	if err != nil {

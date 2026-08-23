@@ -61,7 +61,7 @@ func (p *Ping) httping(ip *net.IPAddr) (int, time.Duration, string) {
 
 		//fmt.Println("IP:", ip, "StatusCode:", response.StatusCode, response.Request.URL)
 		// 如果未指定的 HTTP 状态码，或指定的状态码不合规，则默认只认为 200、301、302 才算 HTTPing 通过
-		if HttpingStatusCode == 0 || HttpingStatusCode < 100 && HttpingStatusCode > 599 {
+		if HttpingStatusCode == 0 || HttpingStatusCode < 100 || HttpingStatusCode > 599 {
 			if response.StatusCode != 200 && response.StatusCode != 301 && response.StatusCode != 302 {
 				if utils.Debug { // 调试模式下，输出更多信息
 					utils.Red.Printf("[调试] IP: %s, 延迟测速终止，HTTP 状态码: %d, 测速地址: %s\n", ip.String(), response.StatusCode, URL)
@@ -77,10 +77,11 @@ func (p *Ping) httping(ip *net.IPAddr) (int, time.Duration, string) {
 			}
 		}
 
-		io.Copy(io.Discard, response.Body)
-
-		// 通过头部参数获取地区码
+		// 通过头部参数获取地区码；无论是否配置了地区过滤都入库学习
 		colo = getHeaderColo(response.Header)
+		if colo != "" {
+			ColoIPDB.SetColo(ip.IP, colo)
+		}
 
 		// 只有指定了地区才匹配机场地区码
 		if HttpingCFColo != "" {
@@ -101,8 +102,9 @@ func (p *Ping) httping(ip *net.IPAddr) (int, time.Duration, string) {
 	for i := 0; i < PingTimes; i++ {
 		request, err := http.NewRequest(http.MethodHead, URL, nil)
 		if err != nil {
-			log.Fatal("意外的错误，情报告：", err)
-			return 0, 0, ""
+			// P1-4：不能用 log.Fatal——测速运行在 goroutine 中，Fatal 会终止整个进程
+			log.Printf("延迟测速请求创建失败: %v", err)
+			continue
 		}
 		request.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_12_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/98.0.4758.80 Safari/537.36")
 		if i == PingTimes-1 {

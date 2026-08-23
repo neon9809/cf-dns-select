@@ -1,4 +1,14 @@
-# ---- 构建阶段 ----
+# ---- 前端构建阶段 ----
+FROM node:20-alpine AS fe
+
+WORKDIR /fe
+COPY web/ui/package.json web/ui/package-lock.json ./
+RUN npm ci
+COPY web/ui/ ./
+# 构建产物输出到 web/static（vite.config.js 中 outDir 为 ../static）
+RUN npm run build
+
+# ---- Go 构建阶段 ----
 FROM golang:1.23-alpine AS builder
 
 ARG VERSION=dev
@@ -14,6 +24,8 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
+# 用前端构建产物覆盖 web/static（go:embed 打包进二进制）
+COPY --from=fe /static web/static
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
     -ldflags "-s -w -X main.version=${VERSION}" \
     -o /cf-dns-select .
@@ -22,7 +34,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
 FROM alpine:3.20
 
 RUN apk add --no-cache ca-certificates tzdata && \
-    addgroup -S dsa && adduser -S dsa -G dsa
+    addgroup -S -g 1000 dsa && adduser -S -u 1000 -G dsa dsa
 
 WORKDIR /app
 COPY --from=builder /cf-dns-select /usr/local/bin/cf-dns-select

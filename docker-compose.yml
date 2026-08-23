@@ -14,6 +14,10 @@ services:
       # DSA_PASSWORD: "your-strong-password"
       # 【可选】Dashboard 监听地址
       # DSA_LISTEN: 0.0.0.0:8080
+      # 【可选】地区库持久化路径（写入挂载卷内，容器重建不丢学习成果）
+      DSA_COLO_IP_DB: /app/data/colo_ip_db.json
+      # 【可选】置于 TLS 反代之后时设为 1，会话 cookie 将携带 Secure 标志
+      # DSA_SECURE_COOKIES: "1"
       TZ: Asia/Shanghai
     volumes:
       - ./data:/app/data     # 配置持久化（config.json）

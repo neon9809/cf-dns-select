@@ -30,6 +30,8 @@ import (
 var version = "dev"
 
 func main() {
+	// 同步版本号到 web 包（/api/health 使用），ldflags 只注入 main.version
+	web.SetVersion(version)
 	var (
 		listen   string
 		cfgFile  string
@@ -89,6 +91,9 @@ func main() {
 		fmt.Println("  请立即记录！该密码仅在本次进程生命周期内有效，")
 		fmt.Println("  重启后若仍未设置 DSA_PASSWORD 会重新生成。")
 		fmt.Println("==================================================")
+	} else if len(password) < 8 {
+		// P2-13：显式弱密码告警（不拒绝启动，保持兼容）
+		fmt.Println("[警告] DSA_PASSWORD 长度不足 8 位，存在被暴力破解的风险，建议使用更强的密码。")
 	}
 
 	srv, err := web.New(cfg, password, cidrs)
@@ -126,7 +131,8 @@ func main() {
 	fmt.Printf("  允许来源网段: %s\n", os.Getenv("DSA_ALLOWED_CIDRS"))
 	fmt.Printf("==============================================\n\n")
 
-	// H-5：优雅退出 —— SIGTERM/SIGINT 后停止接收新连接，等待在途请求完成
+	// H-5：优雅退出 —— SIGTERM/SIGINT 后停止接收新连接，等待在途请求完成；
+	// P0-2：再等待在途测速任务完成（避免写入阶段被杀导致实例间不一致）
 	done := make(chan struct{})
 	go func() {
 		sig := make(chan os.Signal, 1)
@@ -136,6 +142,11 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		_ = httpServer.Shutdown(ctx)
+		if srv.WaitRunners(30 * time.Second) {
+			fmt.Println("在途测速任务已完成。")
+		} else {
+			fmt.Println("[警告] 等待测速任务超时（30 秒），强制退出；下次测速会自动收敛。")
+		}
 		close(done)
 	}()
 
