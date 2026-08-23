@@ -368,20 +368,20 @@ func (s *Server) handleDomainWildcard(w http.ResponseWriter, r *http.Request) {
 	domain := normalizeDomain(in.Domain)
 
 	s.mu.Lock()
-	found := false
-	for i := range s.cfg.DomainMetas {
-		if s.cfg.DomainMetas[i].Domain == domain {
-			s.cfg.DomainMetas[i].Wildcard = in.Wildcard
-			s.cfg.DomainMetas[i].UpdatedAt = time.Now().Format("2006-01-02 15:04:05")
-			found = true
+	exists := false
+	for _, d := range s.cfg.CustomDomains {
+		if d == domain {
+			exists = true
 			break
 		}
 	}
-	if !found {
+	if !exists {
 		s.mu.Unlock()
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到该域名"})
 		return
 	}
+	// 元数据不存在时自动创建（如 fresh start 时内置的默认域名尚无元数据）
+	s.cfg.SetDomainWildcard(domain, in.Wildcard)
 	saveErr := s.cfg.Save()
 	active := s.activeIP
 	results := append([]speedtest.Result(nil), s.status.Results...)

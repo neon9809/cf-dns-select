@@ -344,3 +344,39 @@ func TestBuildWantWildcardBothForms(t *testing.T) {
 		t.Error("未包含子域的域名应清空 *. 形式")
 	}
 }
+
+// fresh start 时内置默认域名（如 openrouter.ai）尚无 DomainMetas，
+// 切换「包含子域」开关应自动创建元数据而不是 404。
+func TestWildcardToggleCreatesMeta(t *testing.T) {
+	t.Setenv("DSA_CONFIG", filepath.Join(t.TempDir(), "config.json"))
+	s, err := New(newTestConfig(), "password123", mustParseCIDRs(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 模拟 fresh start：默认域名存在但元数据为空
+	if len(s.cfg.DomainMetas) != 0 {
+		t.Fatalf("测试前提：默认配置 DomainMetas 应为空，实际 %d", len(s.cfg.DomainMetas))
+	}
+
+	tok, err := s.sessions.newSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPut, "/api/domains/wildcard", strings.NewReader(`{"domain":"openrouter.ai","wildcard":true}`))
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rr.Code, rr.Body.String())
+	}
+	found := false
+	for _, m := range s.cfg.DomainMetas {
+		if m.Domain == "openrouter.ai" && m.Wildcard {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("应自动创建 openrouter.ai 的元数据并置 wildcard=true，实际 %+v", s.cfg.DomainMetas)
+	}
+}
