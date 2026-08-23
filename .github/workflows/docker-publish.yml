@@ -21,6 +21,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: web/ui/package-lock.json
+
+      # 前端在原生 runner 上构建一次（产物与架构无关），
+      # 避免多架构构建时 QEMU 模拟执行 npm 极慢甚至卡死
+      - name: Build frontend
+        working-directory: web/ui
+        run: |
+          npm ci
+          npm run build
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
 
