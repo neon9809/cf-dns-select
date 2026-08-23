@@ -51,7 +51,7 @@ cd cf-dns-select
 # 2. 准备可写的数据目录（容器内用户 uid=1000）
 mkdir -p data && sudo chown -R 1000:1000 data
 
-docker compose up -d --build
+docker compose up -d
 
 # 若未设置 DSA_PASSWORD，查看随机生成的登录密码：
 docker logs cf-dns-select | grep -A 3 "随机"

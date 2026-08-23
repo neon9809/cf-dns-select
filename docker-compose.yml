@@ -1,7 +1,8 @@
 services:
   cf-dns-select:
-    build: .
-    image: cf-dns-select:latest
+    image: ghcr.io/neon9809/cf-dns-select:v0.1.0   # 官方多架构镜像（amd64/arm64）
+    # 若 GitHub 包仓库为私有，先登录后再启动：
+    #   docker login ghcr.io -u <你的用户名>
     container_name: cf-dns-select
     restart: unless-stopped
     ports:
