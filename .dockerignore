@@ -1,0 +1,7 @@
+# .dockerignore
+.git
+data/
+*.md
+!README.md
+result.csv
+config.json

@@ -1,0 +1,21 @@
+services:
+  cf-dns-select:
+    build: .
+    image: cf-dns-select:latest
+    container_name: cf-dns-select
+    restart: unless-stopped
+    ports:
+      - "8080:8080"          # Dashboard（建议置于反代之后或仅绑定内网）
+    environment:
+      # 【必填·安全门禁】允许访问 Dashboard 的来源网段，未配置时容器拒绝启动。
+      # 多个网段用英文逗号分隔。请按你的局域网实际网段修改！
+      DSA_ALLOWED_CIDRS: "192.168.0.0/23"
+      # 【可选】显式指定 Dashboard 登录密码；不设置则每次启动随机生成并打印到容器日志
+      # DSA_PASSWORD: "your-strong-password"
+      # 【可选】Dashboard 监听地址
+      # DSA_LISTEN: 0.0.0.0:8080
+      TZ: Asia/Shanghai
+    volumes:
+      - ./data:/app/data     # 配置持久化（config.json）
+      # 注意：宿主目录属主需与容器用户 uid 匹配，否则配置无法保存：
+      #   sudo chown -R 1000:1000 ./data

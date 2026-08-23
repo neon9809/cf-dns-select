@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>cf-dns-select · Cloudflare 最优节点 → AdGuard Home DNS 重写</title>
+<style>
+:root {
+  --bg: #0f172a; --card: #1e293b; --border: #334155;
+  --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8;
+  --ok: #4ade80; --err: #f87171; --warn: #fbbf24;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  background: var(--bg); color: var(--text); min-height: 100vh;
+}
+.container { max-width: 1100px; margin: 0 auto; padding: 24px 16px 64px; }
+h1 { font-size: 22px; margin-bottom: 4px; }
+.subtitle { color: var(--muted); font-size: 13px; margin-bottom: 20px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+.card {
+  background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+  padding: 18px; margin-bottom: 16px;
+}
+.card h2 { font-size: 15px; margin-bottom: 14px; color: var(--accent); }
+.stat-row { display: flex; gap: 16px; flex-wrap: wrap; }
+.stat { flex: 1; min-width: 120px; }
+.stat .label { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+.stat .value { font-size: 20px; font-weight: 600; word-break: break-all; }
+.stat .value.ok { color: var(--ok); }
+.badge { display:inline-block; padding: 2px 8px; border-radius: 6px; font-size: 11px; background:#334155; }
+.badge.ok { background: rgba(74,222,128,.15); color: var(--ok); }
+.badge.err { background: rgba(248,113,113,.15); color: var(--err); }
+label { display:block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+input[type=text], input[type=number], input[type=password] {
+  width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border);
+  background: #0f172a; color: var(--text); font-size: 13px;
+}
+input:focus { outline: none; border-color: var(--accent); }
+.row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+button {
+  padding: 9px 18px; border-radius: 8px; border: none; cursor: pointer;
+  font-size: 13px; font-weight: 600; transition: opacity .15s;
+}
+button:hover { opacity: .85; }
+.btn-primary { background: var(--accent); color: #06283d; }
+.btn-ghost { background: transparent; color: var(--muted); border: 1px solid var(--border); }
+.btn-danger { background: transparent; color: var(--err); border: 1px solid rgba(248,113,113,.4); }
+.btn-sm { padding: 4px 10px; font-size: 12px; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }
+th { color: var(--muted); font-weight: 500; font-size: 12px; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.actions { display:flex; gap:10px; margin-top:16px; align-items:center; flex-wrap:wrap; }
+.toast {
+  position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);
+  background: var(--card); border: 1px solid var(--border); color: var(--text);
+  padding: 10px 20px; border-radius: 10px; font-size: 13px; display:none; z-index:99;
+  box-shadow: 0 8px 30px rgba(0,0,0,.5); white-space: pre-line; max-width: 80vw;
+}
+.chip {
+  display:inline-flex; align-items:center; gap:6px; background:#0f172a; border:1px solid var(--border);
+  border-radius: 999px; padding: 4px 6px 4px 12px; margin: 3px 4px 3px 0; font-size: 12px;
+}
+.chip button { background:none; color:var(--muted); padding:0 4px; font-size:14px; line-height:1; }
+.spin { display:inline-block; width:14px; height:14px; border:2px solid var(--border);
+  border-top-color: var(--accent); border-radius:50%; animation: sp 1s linear infinite; vertical-align:-2px;}
+@keyframes sp { to { transform: rotate(360deg);} }
+.hint { font-size: 11px; color: var(--muted); margin-top: 4px; }
+
+/* 登录遮罩 */
+#login-overlay {
+  position: fixed; inset: 0; background: rgba(15,23,42,.97); z-index: 200;
+  display: none; align-items: center; justify-content: center;
+}
+#login-overlay.show { display: flex; }
+.login-box { width: 340px; background: var(--card); border: 1px solid var(--border);
+  border-radius: 14px; padding: 28px; }
+.login-box h2 { text-align:center; margin-bottom: 16px; color: var(--accent); }
+.login-box input { margin-bottom: 12px; }
+.login-box button { width: 100%; }
+#login-error { color: var(--err); font-size: 12px; min-height: 16px; margin-bottom: 8px; text-align:center;}
+.inst-row { display:flex; align-items:center; gap:8px; padding:8px 10px; border:1px solid var(--border);
+  border-radius:8px; margin-bottom:6px; font-size:13px; flex-wrap:wrap;}
+.inst-row .name { font-weight:600; min-width:60px; }
+.inst-row .url { color:var(--muted); flex:1; word-break:break-all; }
+</style>
+</head>
+<body>
+
+<!-- 登录 -->
+<div id="login-overlay">
+  <div class="login-box">
+    <h2>⚡ cf-dns-select 登录</h2>
+    <div id="login-error"></div>
+    <input type="password" id="login-pass" placeholder="Dashboard 密码"
+           onkeydown="if(event.key==='Enter')doLogin()">
+    <button class="btn-primary" onclick="doLogin()">登 录</button>
+    <div class="hint" style="margin-top:12px;text-align:center;">首次启动的随机密码打印在容器日志中</div>
+  </div>
+</div>
+
+<div class="container">
+  <h1>⚡ cf-dns-select</h1>
+  <div class="subtitle">CloudflareSpeedTest 优选 IP → 自动写入多个 AdGuard Home 实例的 DNS 重写
+    &nbsp;<button class="btn-ghost btn-sm" onclick="logout()">退出登录</button></div>
+
+  <!-- 状态卡片 -->
+  <div class="card">
+    <h2>运行状态</h2>
+    <div class="stat-row">
+      <div class="stat"><div class="label">最快 IP</div><div class="value mono ok" id="st-best">—</div></div>
+      <div class="stat"><div class="label">延迟</div><div class="value" id="st-delay">—</div></div>
+      <div class="stat"><div class="label">下载速度</div><div class="value" id="st-speed">—</div></div>
+      <div class="stat"><div class="label">地区码</div><div class="value" id="st-colo">—</div></div>
+      <div class="stat"><div class="label">上次测速</div><div class="value" id="st-time" style="font-size:14px">—</div></div>
+    </div>
+    <div class="actions">
+      <button class="btn-primary" id="btn-run" onclick="runNow()">▶ 立即测速并写入全部实例</button>
+      <span id="run-state"></span>
+      <span id="last-error" style="color:var(--err);font-size:12px;"></span>
+    </div>
+  </div>
+
+  <div class="grid">
+    <!-- AdGuard 实例管理 -->
+    <div class="card">
+      <h2>AdGuard Home 实例（多实例同步写入）</h2>
+      <div id="instance-list"><span class="hint">加载中...</span></div>
+      <div style="margin-top:12px;border-top:1px solid var(--border);padding-top:10px;">
+        <div class="row2">
+          <div><label>实例名称</label><input type="text" id="ni-name" placeholder="如：主 / 备"></div>
+          <div><label>地址</label><input type="text" id="ni-url" placeholder="http://192.168.1.2:3000"></div>
+        </div>
+        <div class="row2">
+          <div><label>用户名</label><input type="text" id="ni-user" autocomplete="off"></div>
+          <div><label>密码</label><input type="password" id="ni-pass" autocomplete="new-password" placeholder="留空 = 不修改"></div>
+        </div>
+        <div class="actions" style="margin-top:10px;">
+          <button class="btn-primary btn-sm" onclick="addInstance()">＋ 添加/更新实例</button>
+          <button class="btn-ghost btn-sm" onclick="refreshInstances()">↻ 刷新连通性</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 测速配置 -->
+    <div class="card">
+      <h2>测速与调度</h2>
+      <div class="row2">
+        <div><label>测速端口</label><input type="number" id="c-port"></div>
+        <div><label>自动测速间隔（分钟，0=关闭）</label><input type="number" id="c-interval"></div>
+      </div>
+      <div class="row2">
+        <div><label>延迟上限 (ms，0=不过滤)</label><input type="number" id="c-maxdelay"></div>
+        <div><label>速度下限 (MB/s，0=不过滤)</label><input type="number" id="c-minspeed" step="0.5"></div>
+      </div>
+      <div class="row2">
+        <div><label>下载测速数量</label><input type="number" id="c-testcount"></div>
+        <div><label>IP 段文件</label><input type="text" id="c-ipfile"></div>
+      </div>
+      <label style="margin-top:12px;">
+        <input type="checkbox" id="c-httping" style="width:auto"> HTTPing 模式
+        &nbsp;&nbsp;
+        <input type="checkbox" id="c-testall" style="width:auto"> 测速全部 IP（有上限保护）
+        &nbsp;&nbsp;
+        <input type="checkbox" id="c-dd" style="width:auto"> 禁用下载测速
+        &nbsp;&nbsp;
+        <input type="checkbox" id="c-runonstart" style="width:auto"> 启动时立即测一次
+      </label>
+      <label>HTTPing 匹配地区码（如 HKG,NRT,LAX）</label>
+      <input type="text" id="c-colo" placeholder="留空 = 所有地区">
+    </div>
+  </div>
+
+  <!-- 域名配置 -->
+  <div class="card">
+    <h2>DNS 重写域名</h2>
+    <label>主重写域名（支持通配符）</label>
+    <input type="text" id="c-maindomain" placeholder="*.example.com">
+    <label>其他使用 Cloudflare 的域名（每个域名都会写入所有实例的同一条最优 IP 重写）</label>
+    <div style="display:flex; gap:8px;">
+      <input type="text" id="new-domain" placeholder="例如 openrouter.ai" style="flex:1"
+             onkeydown="if(event.key==='Enter')addDomain()">
+      <button class="btn-primary btn-sm" onclick="addDomain()">＋ 添加</button>
+    </div>
+    <div id="domain-list" style="margin-top:10px;"></div>
+  </div>
+
+  <!-- 结果表 -->
+  <div class="card">
+    <h2>最近测速结果（Top 20）</h2>
+    <table>
+      <thead><tr><th>#</th><th>IP 地址</th><th>延迟(ms)</th><th>速度(MB/s)</th><th>丢包率</th><th>地区码</th></tr></thead>
+      <tbody id="result-body"><tr><td colspan="6" style="color:var(--muted)">暂无数据，点击「立即测速」开始</td></tr></tbody>
+    </table>
+  </div>
+
+  <!-- 写入记录 -->
+  <div class="card">
+    <h2>上次写入记录（按实例）</h2>
+    <table>
+      <thead><tr><th>实例</th><th>域名</th><th>指向 IP</th><th>时间</th><th>状态</th></tr></thead>
+      <tbody id="written-body"><tr><td colspan="5" style="color:var(--muted)">暂无记录</td></tr></tbody>
+    </table>
+  </div>
+
+  <div class="actions" style="justify-content:center; margin-top:8px;">
+    <button class="btn-primary" onclick="saveConfig()">💾 保存全部配置</button>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+
+// XSS 防护：所有动态内容一律经 esc() 后再插入 innerHTML
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({
+    '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+  }[c]));
+}
+
+function toast(msg, isErr) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.style.borderColor = isErr ? 'var(--err)' : 'var(--border)';
+  t.style.display = 'block';
+  clearTimeout(t._timer);
+  t._timer = setTimeout(() => t.style.display = 'none', 3000);
+}
+
+let authToken = sessionStorage.getItem('dsa_token') || '';
+
+async function api(path, opts = {}) {
+  opts.headers = Object.assign({'Content-Type':'application/json'}, opts.headers || {});
+  if (authToken) opts.headers['Authorization'] = 'Bearer ' + authToken;
+  const resp = await fetch(path, opts);
+  if (resp.status === 401) { showLogin(); throw new Error('未登录或会话已过期'); }
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok && !data.error) throw new Error('HTTP ' + resp.status);
+  return data;
+}
+
+function showLogin() {
+  $('login-overlay').classList.add('show');
+  setTimeout(() => $('login-pass').focus(), 50);
+}
+
+async function doLogin() {
+  $('login-error').textContent = '';
+  try {
+    const r = await fetch('/api/login', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({password: $('login-pass').value})
+    });
+    const data = await r.json();
+    if (!r.ok) { $('login-error').textContent = data.error || '登录失败'; return; }
+    authToken = data.token;
+    sessionStorage.setItem('dsa_token', authToken);
+    $('login-overlay').classList.remove('show');
+    $('login-pass').value = '';
+    boot();
+  } catch (e) { $('login-error').textContent = e.message; }
+}
+
+function logout() {
+  authToken = '';
+  sessionStorage.removeItem('dsa_token');
+  showLogin();
+}
+
+// ---------- 加载 ----------
+async function loadConfig() {
+  const c = await api('/api/config');
+  $('c-port').value = c.port ?? 443;
+  $('c-interval').value = c.interval_minutes ?? 60;
+  $('c-maxdelay').value = c.max_delay ?? 0;
+  $('c-minspeed').value = c.min_speed ?? 0;
+  $('c-testcount').value = c.test_count ?? 10;
+  $('c-ipfile').value = c.ip_file || 'ip.txt';
+  $('c-httping').checked = !!c.httping;
+  $('c-testall').checked = !!c.test_all;
+  $('c-dd').checked = !!c.disable_download;
+  $('c-runonstart').checked = !!c.run_on_start;
+  $('c-colo').value = c.cfcolo || '';
+  $('c-maindomain').value = c.rewrite_domain || '';
+  renderDomains(c.custom_domains || []);
+}
+
+let domains = [];
+function renderDomains(list) {
+  domains = list;
+  const el = $('domain-list');
+  el.innerHTML = list.length ? '' : '<span class="hint">暂无额外域名</span>';
+  list.forEach(d => {
+    const chip = document.createElement('span');
+    chip.className = 'chip';
+    const name = document.createElement('span');
+    name.className = 'mono';
+    name.textContent = d;               // textContent 防 XSS
+    chip.appendChild(name);
+    const btn = document.createElement('button');
+    btn.textContent = '×';
+    btn.onclick = () => removeDomain(d);
+    chip.appendChild(btn);
+    el.appendChild(chip);
+  });
+}
+
+async function addDomain() {
+  const v = $('new-domain').value.trim();
+  if (!v) return;
+  await api('/api/domains', { method:'POST', body: JSON.stringify({domain:v}) });
+  $('new-domain').value = '';
+  await refreshDomains();
+}
+async function removeDomain(d) {
+  await api('/api/domains/' + encodeURIComponent(d), { method:'DELETE' });
+  await refreshDomains();
+}
+async function refreshDomains() {
+  const r = await api('/api/domains');
+  renderDomains(r.domains || []);
+}
+
+// ---------- AdGuard 实例 ----------
+async function refreshInstances() {
+  const r = await api('/api/instances');
+  renderInstances(r.instances || []);
+}
+function renderInstances(list) {
+  const el = $('instance-list');
+  el.innerHTML = list.length ? '' : '<span class="hint">尚未添加任何 AdGuard Home 实例</span>';
+  list.forEach(inst => {
+    const row = document.createElement('div');
+    row.className = 'inst-row';
+    const st = inst.ok
+      ? '<span class="badge ok">在线 · ' + inst.rules + ' 条规则</span>'
+      : '<span class="badge err" title="' + esc(inst.error||'') + '">离线</span>';
+    row.innerHTML =
+      '<span class="name">' + esc(inst.name) + '</span>' +
+      '<span class="url mono">' + esc(inst.url) + '</span>' + st;
+    const btnView = document.createElement('button');
+    btnView.className = 'btn-ghost btn-sm';
+    btnView.textContent = '查看重写';
+    btnView.onclick = () => viewRewrites(inst.url);
+    const btnDel = document.createElement('button');
+    btnDel.className = 'btn-danger btn-sm';
+    btnDel.textContent = '删除';
+    btnDel.onclick = () => deleteInstance(inst.url);
+    row.appendChild(btnView);
+    row.appendChild(btnDel);
+    el.appendChild(row);
+  });
+}
+
+async function addInstance() {
+  const body = {
+    name: $('ni-name').value.trim(),
+    url: $('ni-url').value.trim(),
+    username: $('ni-user').value.trim(),
+    password: $('ni-pass').value,
+  };
+  if (!body.url) { toast('请填写实例地址', true); return; }
+  try {
+    // 先测试连通性再保存
+    const t = await api('/api/test-instance', { method:'POST', body: JSON.stringify(body) });
+    if (!t.ok && !confirm('连接测试失败：' + (t.error||'') + '\n仍要保存该实例吗？')) return;
+    await api('/api/instances', { method:'POST', body: JSON.stringify(body) });
+    $('ni-name').value = ''; $('ni-url').value = ''; $('ni-user').value = ''; $('ni-pass').value = '';
+    toast('实例已保存 ✓');
+    await refreshInstances();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function deleteInstance(url) {
+  if (!confirm('确定删除实例 ' + url + ' ？')) return;
+  await api('/api/instances', { method:'DELETE', body: JSON.stringify({url}) });
+  await refreshInstances();
+}
+
+async function viewRewrites(url) {
+  try {
+    const r = await api('/api/rewrites?url=' + encodeURIComponent(url));
+    const list = r.rewrites || [];
+    toast(url + ' 共 ' + list.length + ' 条重写规则\n' +
+      list.slice(0, 5).map(x => x.domain + ' -> ' + x.answer).join('\n'));
+  } catch (e) { toast(e.message, true); }
+}
+
+// ---------- 状态 ----------
+async function loadStatus() {
+  const s = await api('/api/status');
+  $('st-best').textContent = s.best_ip || '—';
+  $('st-delay').textContent = s.best_delay_ms ? s.best_delay_ms.toFixed(1) + ' ms' : '—';
+  $('st-speed').textContent = s.best_speed_mbps ? s.best_speed_mbps.toFixed(2) + ' MB/s' : '—';
+  $('st-colo').textContent = s.best_colo || '—';
+  $('st-time').textContent = s.last_run_time || '—';
+  $('last-error').textContent = s.last_error || '';
+  $('run-state').innerHTML = s.running ? '<span class="spin"></span> 测速中...' : '';
+
+  const tb = $('result-body');
+  if (s.results && s.results.length) {
+    tb.innerHTML = s.results.slice(0, 20).map((r, i) =>
+      `<tr><td>${i+1}</td><td class="mono">${esc(r.ip)}</td><td>${r.delay_ms.toFixed(1)}</td>` +
+      `<td>${r.speed_mbps.toFixed(2)}</td><td>${(r.loss_rate*100).toFixed(0)}%</td><td>${esc(r.colo)||'—'}</td></tr>`
+    ).join('');
+  } else if (!s.running) {
+    tb.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">暂无数据，点击「立即测速」开始</td></tr>';
+  }
+
+  const wb = $('written-body');
+  if (s.written_domains && s.written_domains.length) {
+    wb.innerHTML = s.written_domains.map(w =>
+      `<tr><td>${esc(w.instance)}</td><td class="mono">${esc(w.domain)}</td><td class="mono">${esc(w.answer)}</td><td>${esc(w.time)}</td>` +
+      `<td>${w.error ? `<span class="badge err" title="${esc(w.error)}">失败</span>` : `<span class="badge ok">成功</span>`}</td></tr>`
+    ).join('');
+  } else {
+    wb.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">暂无记录</td></tr>';
+  }
+
+  if (s.running) setTimeout(loadStatus, 2000);
+}
+
+async function runNow() {
+  try {
+    const r = await api('/api/run', { method:'POST' });
+    toast(r.message || '已开始');
+    setTimeout(loadStatus, 800);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function saveConfig(silent) {
+  const body = {
+    port: +$('c-port').value || 443,
+    interval_minutes: +$('c-interval').value || 0,
+    max_delay: +$('c-maxdelay').value || 0,
+    min_speed: +$('c-minspeed').value || 0,
+    test_count: +$('c-testcount').value || 10,
+    ip_file: $('c-ipfile').value.trim() || 'ip.txt',
+    httping: $('c-httping').checked,
+    test_all: $('c-testall').checked,
+    disable_download: $('c-dd').checked,
+    run_on_start: $('c-runonstart').checked,
+    cfcolo: $('c-colo').value.trim(),
+    rewrite_domain: $('c-maindomain').value.trim(),
+    custom_domains: domains,
+  };
+  try {
+    await api('/api/config', { method:'POST', body: JSON.stringify(body) });
+    if (!silent) toast('配置已保存 ✓');
+  } catch (e) { toast('保存失败: ' + e.message, true); }
+}
+
+function boot() {
+  loadConfig().then(loadStatus).then(refreshInstances).catch(e => console.error(e));
+}
+
+// 启动：先探测是否已登录
+(async () => {
+  if (!authToken) { showLogin(); return; }
+  try {
+    await api('/api/status');
+    boot();
+  } catch (e) { /* showLogin 已由 api() 触发 */ }
+})();
+
+setInterval(() => {
+  if (!authToken) return;
+  api('/api/status').then(s => { if (s.running) loadStatus(); }).catch(()=>{});
+}, 5000);
+</script>
+</body>
+</html>

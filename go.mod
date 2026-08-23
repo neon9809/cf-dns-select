@@ -1,6 +1,6 @@
-module github.com/XIU2/CloudflareSpeedTest
+module github.com/neon9809/cf-dns-select
 
-go 1.18
+go 1.22
 
 require (
 	github.com/VividCortex/ewma v1.2.0

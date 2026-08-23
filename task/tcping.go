@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/XIU2/CloudflareSpeedTest/utils"
+	"github.com/neon9809/cf-dns-select/utils"
 )
 
 const (
@@ -46,9 +46,12 @@ func checkPingDefault() {
 	}
 }
 
-func NewPing() *Ping {
+func NewPing() (*Ping, error) {
 	checkPingDefault()
-	ips := loadIPRanges()
+	ips, err := loadIPRanges()
+	if err != nil {
+		return nil, err
+	}
 	return &Ping{
 		wg:      &sync.WaitGroup{},
 		m:       &sync.Mutex{},
@@ -56,7 +59,7 @@ func NewPing() *Ping {
 		csv:     make(utils.PingDelaySet, 0),
 		control: make(chan bool, Routines),
 		bar:     utils.NewBar(len(ips), "可用:", ""),
-	}
+	}, nil
 }
 
 func (p *Ping) Run() utils.PingDelaySet {
@@ -130,10 +133,13 @@ func (p *Ping) appendIPData(data *utils.PingData) {
 // handle tcping
 func (p *Ping) tcpingHandler(ip *net.IPAddr) {
 	recv, totalDlay, colo := p.checkConnection(ip)
+	// 在锁内读取 len(p.csv)，避免与其他 goroutine 的 append 并发竞争（上游原版存在此数据竞争）
+	p.m.Lock()
 	nowAble := len(p.csv)
 	if recv != 0 {
 		nowAble++
 	}
+	p.m.Unlock()
 	p.bar.Grow(1, strconv.Itoa(nowAble))
 	if recv == 0 {
 		return
