@@ -1361,26 +1361,33 @@ func (s *Server) runOnce(trigger string) {
 		if dir := filepath.Dir(cfg.IPFile); dir != "." && dir != "" {
 			v6File = filepath.Join(dir, "ipv6.txt")
 		}
-		onProgress(speedtest.Progress{Phase: "ping", PhaseLabel: "IPv6 延迟测速中", Current: 0, Total: 0})
+		onProgress(speedtest.Progress{Phase: "ping", PhaseLabel: "IPv6 测速中", Current: 0, Total: 0})
 		v6Results, err6 := speedtest.Run(speedtest.Options{
-			IPFile:          v6File,
-			Port:            cfg.Port,
-			Httping:         cfg.Httping,
-			CFColo:          cfg.CFColo,
-			MaxDelayMs:      cfg.MaxDelay,
-			MinSpeedMBps:    cfg.MinSpeed,
-			TestCount:       cfg.TestCount,
-			PingTimes:       cfg.PingTimes,
-			Routines:        cfg.Routines,
-			TestAll:         false, // IPv6 段太大，固定随机采样
-			URL:             cfg.TestURL,
-			DisableDownload: true, // IPv6 只测延迟，不重复下载测速
+			IPFile:       v6File,
+			Port:         cfg.Port,
+			Httping:      cfg.Httping,
+			CFColo:       cfg.CFColo,
+			MaxDelayMs:   cfg.MaxDelay,
+			MinSpeedMBps: cfg.MinSpeed,
+			TestCount:    cfg.TestCount,
+			PingTimes:    cfg.PingTimes,
+			Routines:     cfg.Routines,
+			TestAll:      false, // IPv6 段太大，固定随机采样
+			URL:          cfg.TestURL,
+			// 与 IPv4 一致：启用下载测速时 IPv6 同样测下载
+			DisableDownload: cfg.DisableDownload,
 		}, onProgress)
 		if err6 != nil {
 			fmt.Printf("[%s] IPv6 测速跳过: %v\n", now, err6)
 		} else {
 			allResults = append(allResults, v6Results...)
 			sort.SliceStable(allResults, func(i, j int) bool {
+				// 启用下载测速时按速度排名（与 IPv4 轮一致），速度相同再比丢包/延迟
+				if !cfg.DisableDownload {
+					if allResults[i].SpeedMBps != allResults[j].SpeedMBps {
+						return allResults[i].SpeedMBps > allResults[j].SpeedMBps
+					}
+				}
 				if allResults[i].LossRate != allResults[j].LossRate {
 					return allResults[i].LossRate < allResults[j].LossRate
 				}
