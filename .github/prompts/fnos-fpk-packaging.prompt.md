@@ -245,6 +245,14 @@ HEALTHCHECK --interval=60s --timeout=5s --start-period=10s \
 | 14 | 本应用的登录令牌被同主机其他应用收到 | 统一网关下所有应用同源，Cookie `Path=/` | 入口把 Cookie 的 Path 收窄到应用前缀 |
 | 15 | 升级后新容器创建失败：容器名已被占用 | 旧容器建在已删除的服务下，Compose 当作孤儿保留，新服务同名 | 升级回调清理不属于当前服务的同名容器；compose up 带 `--remove-orphans` |
 | 16 | Release 步骤报 `TarFile is closed` | 产物校验脚本在 `with tarfile.open(...)` 块外读取内层归档 | 在块内把要用的成员读出来，或把断言写进块内 |
+| 17 | 装出来的包里更新日志只剩半句 | manifest 的值里写了 `#`，官方 fnpack 把它当注释起点，其后的内容打包时丢失（`fpksb` 自己的解析不受影响，两个打包器的产物对比发现不了） | 值里不要出现 `#`，改用文字描述；`fpksb check` 会报错，CI 产物校验比对包内 manifest 与源码 |
+
+## manifest 的值里不能出现 `#`
+
+官方 fnpack（以及安装器）把 manifest 值里的 `#` 当作注释起点，其后的内容在打包时整段丢失。
+`fpksb` 的内置解析不会截断，所以本地 `fpksb check`、内置打包器都看不出来，只有官方 fnpack 的产物才会暴露。
+改完 manifest 后，用官方 fnpack 打一次包，把包内 manifest 与源码逐行比对（忽略键列对齐与 `checksum` 行）；
+CI 的产物校验步骤已经包含这项比对。
 
 ## 发版前在本地演练 CI 步骤
 

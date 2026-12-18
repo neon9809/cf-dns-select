@@ -299,6 +299,23 @@ jobs:
               if expect_ver:
                   assert ver == expect_ver, "包版本 %s 与 tag %s 不一致" % (ver, expect_ver)
 
+              # fnpack 打包时会规范化 manifest（键列对齐）并追加 checksum 行；除此之外，包内 manifest 必须与源码一致。
+              # 值里出现 # 时 fnpack 会把其后的内容当成注释丢掉（v0.4.0 的 changelog 曾因此被截断），这里拦住这类内容丢失。
+              with open(os.path.join(os.environ["FPK_DIR"], "manifest"), encoding="utf-8") as f:
+                  src_mf = f.read()
+
+              def mf_lines(text):
+                  return {l.replace(" ", "").rstrip() for l in text.splitlines() if l.strip() and not l.startswith("checksum")}
+
+              def mf_keys(lines):
+                  return ", ".join(sorted(x.split("=", 1)[0][:24] for x in lines)) or "无"
+
+              lost, added = mf_lines(src_mf) - mf_lines(mf), mf_lines(mf) - mf_lines(src_mf)
+              assert not lost and not added, (
+                  "包内 manifest 与源码不一致（打包时内容被改写，例如值里的 # 被当成注释）"
+                  "；丢失的行: " + mf_keys(lost) + "；多出的行: " + mf_keys(added)
+              )
+
               app = t.extractfile("app.tgz").read()
               assert app[:2] == b"\x1f\x8b", "app.tgz 必须是 gzip 压缩流"
               chk = re.search(r"(?m)^checksum\s*=\s*([0-9a-f]{32})\s*$", mf)

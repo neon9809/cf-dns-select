@@ -103,7 +103,15 @@ async function checkProject(dir, opts = {}) {
   // -------------------------------------------------------------- manifest
   let mf = {};
   if (exists(path.join(dir, 'manifest'))) {
-    mf = parseManifest(readText(path.join(dir, 'manifest')));
+    const mfText = readText(path.join(dir, 'manifest'));
+    mf = parseManifest(mfText);
+    // 官方 fnpack 与安装器把值里的 # 当作注释起点：其后的内容在打包时会被丢掉
+    // （曾导致整段 changelog 被截断成半句话）。fpksb 自己的解析不受影响，所以必须直接检查原文。
+    for (const line of mfText.split(/\r?\n/)) {
+      const kv = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+      if (kv && kv[2].includes('#'))
+        E(`manifest.${kv[1]} 的值里含有 #：官方 fnpack 把它当作注释起点，其后的内容打包时会丢失，请改用文字描述（如「井号」）`);
+    }
     if (!mf.appname) E('manifest 缺少 appname（应用唯一标识）');
     else {
       if (!/^[a-z0-9][a-z0-9._-]*$/.test(mf.appname)) E(`manifest.appname 非法: "${mf.appname}"（建议小写字母/数字/-）`);
