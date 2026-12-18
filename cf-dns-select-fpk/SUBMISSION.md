@@ -87,7 +87,7 @@ host 网络下容器与宿主共用网络栈，因此：
 
 ## 7. 镜像版本策略
 
-compose 引用固定版本标签 `ghcr.io/neon9809/cf-dns-select:0.4.0`
+compose 引用固定版本标签 `ghcr.io/neon9809/cf-dns-select:0.4.0-1`
 （与 manifest.version 一致，不使用 latest）。理由：
 
 - 同一 .fpk 在任何时间安装得到完全相同的镜像，审核可复现、用户可回滚；

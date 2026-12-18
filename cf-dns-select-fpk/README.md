@@ -4,9 +4,13 @@
 （Cloudflare 最优节点自动测速 + 多实例 DNS 重写，内置 Web Dashboard）
 以 **Docker 应用**形态打包为飞牛 fnOS 的 `.fpk` 安装包。
 
-**版本约定**：包版本与上游应用版本保持一致（当前 `0.4.0`），
-compose 镜像固定为 `ghcr.io/neon9809/cf-dns-select:0.4.0`，不使用 latest——
+**版本约定**：包版本与上游应用版本保持一致（当前 `0.4.0-1`），
+compose 镜像固定为 `ghcr.io/neon9809/cf-dns-select:0.4.0-1`，不使用 latest——
 保证同一个 .fpk 在任何时间安装出的内容完全一致，可复现、可回滚。
+
+应用代码不变、只是安装包需要重发时，用修订后缀另发一版（如 `0.4.0-1`），不改动应用版本号：
+`0.4.0` 的安装包在打包时更新说明被截断（manifest 的值里写了 `#`，官方 fnpack 把它当成注释），
+`0.4.0-1` 是同一份代码重新打包的版本。
 
 ## 访问模型（0.4.0 起）
 
@@ -63,12 +67,12 @@ IPv6 测速要求容器持有真实的宿主 IPv6 路由。host 网络下容器�
 
 ```
 cf-dns-select-fpk/
-├── manifest                        # 应用元数据（appname/version=0.4.0/platform=all/os_min_version=1.2.1200）
+├── manifest                        # 应用元数据（appname/version=0.4.0-1/platform=all/os_min_version=1.2.1200）
 ├── SUBMISSION.md                   # 提交审核说明（host 网络论证 / 暴露面 / 访问控制 / 权限模型）
 ├── ICON.PNG / ICON_256.PNG         # 包图标 64/256
 ├── app/
 │   ├── docker/
-│   │   ├── docker-compose.yaml     # 两个 service，同一镜像 ghcr.io/neon9809/cf-dns-select:0.4.0
+│   │   ├── docker-compose.yaml     # 两个 service，同一镜像 ghcr.io/neon9809/cf-dns-select:0.4.0-1
 │   │   ├── .env                    # BIND_PORT / PUID / PGID 默认值（随包携带）
 │   │   └── env/app.env             # 运行参数默认值（TZ，随包携带，安装后必然存在）
 │   └── ui/
@@ -90,7 +94,7 @@ cf-dns-select-fpk/
 
 ## 关键设计
 
-- **镜像固定版本**：两个 service 都引用 `ghcr.io/neon9809/cf-dns-select:0.4.0`。
+- **镜像固定版本**：两个 service 都引用 `ghcr.io/neon9809/cf-dns-select:0.4.0-1`。
   升级 = 发布新 .fpk（新 tag 新镜像），不追上游 floating tag。
 - **桌面入口**：`app/ui/config` 声明 `gatewayPrefix: /app/cf-dns-select`、`gatewaySocket: app.sock`，
   `protocol` 与 `port` 被网关忽略。manifest 不声明 `service_port`，并设 `checkport=false`
@@ -176,17 +180,17 @@ cd cf-dns-select-fpk && fnpack build --key ./developer.key --cert ./developer.cr
 `.github/workflows/docker-publish.yml` 在推送 `v*` 标签时自动完成：
 
 1. **镜像**：校验标签与 manifest 版本一致 → 构建前端 → 多架构（amd64/arm64）镜像推送 GHCR
-   （`:0.4.0`、`:v0.4.0`、`:latest`）。通用 Docker 部署与飞牛包共用这一个镜像；
+   （`:版本号`、`:v版本号`；标签不带 `-` 后缀时还会更新 `:latest`）。通用 Docker 部署与飞牛包共用这一个镜像；
 2. **应用包**：`fpksb check --strict`（有警告即失败，审核口径按硬约束处理）→ 校验镜像已发布、
    为 amd64/arm64 双架构、含统一网关入口程序且内置版本与标签一致 → 三方版本一致性 →
    下载官方 fnpack（钉死版本与 sha256）→ 冒烟测试 → 用仓库 Secret 里的开发者证书签名打包 →
    校验包结构、审核口径（无端口映射、只监听 IPv4 回环、不定义 Docker 网络、统一网关入口完整）与签名 →
    生成 `SHA256SUMS.txt` → 附着到同名 Release。
 
-发版时保证 manifest.version、compose 镜像标签、git 标签三者一致（如 `0.4.0` / `:0.4.0` / `v0.4.0`）：
+发版时保证 manifest.version、compose 镜像标签、git 标签三者一致（如 `0.4.0-1` / `:0.4.0-1` / `v0.4.0-1`）：
 
 ```bash
-git tag v0.4.0 && git push origin v0.4.0
+git tag v0.4.0-1 && git push origin v0.4.0-1
 ```
 
 三者不一致时 CI 直接失败，防止版本漂移。Secret 名称：`FPK_SIGNING_KEY`（私钥）、

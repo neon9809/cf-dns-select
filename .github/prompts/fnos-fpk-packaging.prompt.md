@@ -205,6 +205,9 @@ HEALTHCHECK --interval=60s --timeout=5s --start-period=10s \
 **三处版本必须一致**，CI 校验：`git tag v0.4.0` = `manifest.version 0.4.0`
 = `compose image: ...:0.4.0`。
 
+应用代码不变、只是安装包需要重发时，用修订后缀另发一版（如 `0.4.0-1`），不改动应用版本号；
+工作流对带 `-` 的标签不更新镜像的 `latest`。
+
 `.github/workflows/docker-publish.yml` 参考实现（tag 触发 + workflow_dispatch）：
 
 1. **镜像 job**：先校验 tag 与 manifest 版本一致（防止误推旧 tag 把旧代码打成 `latest`）→

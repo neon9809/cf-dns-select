@@ -19,7 +19,7 @@ name: cf-dns-select
 
 services:
   cf-dns-select:
-    image: ghcr.io/neon9809/cf-dns-select:0.4.0
+    image: ghcr.io/neon9809/cf-dns-select:0.4.0-1
     container_name: cf-dns-select
     restart: unless-stopped
     # host 模式：直接继承宿主网络栈。Dashboard 只监听 127.0.0.1，局域网访问不到这个端口；
@@ -45,7 +45,7 @@ services:
         max-file: "3"
 
   cf-dns-select-gateway:
-    image: ghcr.io/neon9809/cf-dns-select:0.4.0
+    image: ghcr.io/neon9809/cf-dns-select:0.4.0-1
     container_name: cf-dns-select-gateway
     restart: unless-stopped
     # 应用目录（下方挂载为 /app/target）归应用包用户所有：以包用户身份运行，才有权在其中创建
