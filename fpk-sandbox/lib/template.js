@@ -82,6 +82,12 @@ function uiConfig(o) {
  * net: 'host' keeps host networking (needed for raw IPv4/IPv6 probing);
  * net: 'bridge' maps ${TRIM_SERVICE_PORT} to the container port.
  *
+ * 审核口径（飞牛应用审核的两个常见整改点）：
+ *   - 发布端口限定宿主机 IPv4 地址（0.0.0.0:端口:容器端口）。不写地址时 Docker 会同时在 IPv6 上
+ *     监听，审核会指出「暴露了公网 IPv6 的端口」；
+ *   - 桥接网络接入系统默认的 trim-default（external），不让 Compose 为项目自建网桥，
+ *     否则审核会要求论证其必要性。
+ *
  * Runtime parameters use an env file SHIPPED INSIDE the package
  * (${TRIM_APPDEST}/docker/env/app.env): it exists as soon as files are
  * applied, so `docker compose up` can never fail on a missing env_file —
@@ -97,7 +103,7 @@ function compose(o) {
   if (o.net === 'host') {
     svc.network_mode = 'host';
   } else {
-    svc.ports = ['${TRIM_SERVICE_PORT}:' + (o.containerPort || o.servicePort || 8080)];
+    svc.ports = ['0.0.0.0:${TRIM_SERVICE_PORT}:' + (o.containerPort || o.servicePort || 8080)];
   }
   if (o.envFile !== false) {
     svc.env_file = ['${TRIM_APPDEST}/docker/env/app.env'];
@@ -110,7 +116,9 @@ function compose(o) {
   lines.push(`    container_name: ${svc.container_name}`);
   lines.push('    restart: unless-stopped');
   if (svc.network_mode) lines.push(`    network_mode: ${svc.network_mode}`);
-  if (svc.ports) lines.push('    ports:', ...svc.ports.map((p) => `      - "${p}"`));
+  if (svc.ports) {
+    lines.push('    # 限定宿主机 IPv4 地址：不写地址会同时监听 IPv6（审核整改点）', '    ports:', ...svc.ports.map((p) => `      - "${p}"`));
+  }
   if (svc.env_file)
     lines.push(
       '    # 运行参数文件随包携带，安装后必然存在；向导值由生命周期脚本同步覆盖',
@@ -119,6 +127,17 @@ function compose(o) {
     );
   if (svc.volumes) lines.push('    volumes:', ...svc.volumes.map((v) => `      - ${v}`));
   lines.push('    logging:', `      driver: ${svc.logging.driver}`, '      options:', `        max-size: "${svc.logging.options['max-size']}"`, `        max-file: "${svc.logging.options['max-file']}"`);
+  if (svc.ports) {
+    // 顶层 networks 块必须放在全部 service 之后
+    lines.push(
+      '',
+      '# 接入系统默认网桥 trim-default，不为本项目自建 Docker 网络（审核整改点）',
+      'networks:',
+      '  default:',
+      '    external: true',
+      '    name: trim-default'
+    );
+  }
   return lines.join('\n') + '\n';
 }
 

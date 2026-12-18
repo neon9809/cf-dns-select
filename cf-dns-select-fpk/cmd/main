@@ -1,86 +1,142 @@
 #!/bin/bash
 # fnOS 生命周期脚本：start / stop / status。
 # Docker 栈由应用中心根据 config/resource 中的 docker-project 声明启动和停止；
-# 本脚本负责保证部署/运行参数文件就位、清理与所选模式不一致的旧容器，并如实上报状态。
+# 本脚本负责保证部署/运行参数文件就位、纠正与当前配置不一致的容器，并如实上报状态。
+#
+# 编排里有两个容器：应用本体 cf-dns-select 与统一网关入口 cf-dns-select-gateway。
+# 运行状态以应用本体为准。
 
 CONTAINER="cf-dns-select"
+CONTAINER_GATEWAY="cf-dns-select-gateway"
 TARGET_ENV="${TRIM_APPDEST}/docker/env/app.env"    # compose env_file（随包携带）
-TARGET_DOTENV="${TRIM_APPDEST}/docker/.env"        # compose profiles 选择（随包携带）
-MASTER_ENV="${TRIM_PKGETC}/app.env"                # 运行参数主副本（升级保留）
-MASTER_DEPLOY="${TRIM_PKGETC}/deploy.conf"         # 部署参数主副本（模式/端口）
+TARGET_DOTENV="${TRIM_APPDEST}/docker/.env"        # compose 插值变量（随包携带）
+MASTER_ENV="${TRIM_PKGETC}/app.env"                # 运行参数主副本（时区 / 密码，升级保留）
+MASTER_DEPLOY="${TRIM_PKGETC}/deploy.conf"         # 部署参数主副本（内部端口，升级保留）
 OLD_ENV="${TRIM_PKGVAR}/env/app.env"               # v1.0.0 旧位置（迁移用）
 
-DEFAULT_CIDRS="192.168.0.0/16,10.0.0.0/8,172.16.0.0/12"
+DEFAULT_PORT="8080"
 DEFAULT_TZ="Asia/Shanghai"
 
+# ---- 登录密码在 env 文件中的写法（各生命周期脚本各存一份，保持一致） -----------------
+# Compose 解析 env_file 时，不带引号的值会去掉首尾空白与成对引号、截掉 " #" 起的注释、展开 $ 变量，
+# 密码里带这些字符就会「设置了却登录不上」。因此密码统一写成字面量：
+#   - 不含单引号：'…'（引号内按字节原样，不做任何转义）；
+#   - 含单引号："…"（要求不含 " \ $，这三个字符在双引号内会被转义或展开）。
+# 两种写法都不能以反斜杠结尾（结尾的 \" 或 \' 会被当成转义的引号）。
+password_issue() {   # 密码可安全写入时无输出并返回 0；否则输出原因并返回 1
+    case "$1" in
+        *$'\n'*|*$'\r'*) echo "登录密码不能包含换行。" ; return 1 ;;
+        *\\)             echo "登录密码不能以反斜杠（\）结尾，请更换。" ; return 1 ;;
+    esac
+    case "$1" in
+        *\'*)
+            case "$1" in
+                *\"*|*\\*|*\$*)
+                    echo "登录密码同时含有单引号与双引号、反斜杠或 \$，无法安全保存，请更换。" ; return 1 ;;
+            esac ;;
+    esac
+    return 0
+}
+
+password_env_line() {   # 输出 DSA_PASSWORD=… 一行；调用前须通过 password_issue 校验
+    case "$1" in
+        *\'*) printf 'DSA_PASSWORD="%s"\n' "$1" ;;
+        *)     printf "DSA_PASSWORD='%s'\n" "$1" ;;
+    esac
+}
+
+legacy_password_value() {   # 把 0.3.x 不加引号的 DSA_PASSWORD 原文换算成应用当时实际收到的密码
+    # 即 Compose 对不带引号值的解析结果：去首部空白，截掉 " #" 起的注释与尾部空白。
+    # 含 $ 的旧密码取决于当时的环境变量，无法还原，按原文保留。
+    local v=$1
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%% #*}"
+    v="${v%"${v##*[![:space:]]}"}"
+    printf '%s' "$v"
+}
+
+normalize_password_line() {   # $1 = 主副本里的 DSA_PASSWORD=… 行；输出当前写法的同一行
+    local v=${1#DSA_PASSWORD=}
+    case "$v" in
+        \'*|\"*) printf '%s\n' "$1" ; return ;;    # 以引号开头：Compose 本就按字面量解析，原样保留
+    esac
+    v="$(legacy_password_value "$v")"
+    [ -n "$v" ] || return 0
+    if [ -z "$(password_issue "$v")" ]; then
+        password_env_line "$v"
+    else
+        printf '%s\n' "$1"                          # 无法安全表示的旧密码保持原样
+    fi
+}
+
+is_port() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$1" -ge 100 ] && [ "$1" -le 65535 ]
+}
+
 ensure_masters() {
-    # 部署主副本：默认 host 模式
+    mkdir -p "$(dirname "$MASTER_DEPLOY")" "$(dirname "$MASTER_ENV")"
+    # 部署主副本：内部端口
     if [ ! -f "$MASTER_DEPLOY" ]; then
-        mkdir -p "$(dirname "$MASTER_DEPLOY")"
-        {
-            echo "NET_MODE=${wizard_net:-host}"
-            echo "BIND_PORT=${wizard_port:-8080}"
-        } > "$MASTER_DEPLOY"
+        PORT="${wizard_port:-$DEFAULT_PORT}"
+        is_port "$PORT" || PORT="$DEFAULT_PORT"
+        printf 'BIND_PORT=%s\n' "$PORT" > "$MASTER_DEPLOY"
         chmod 600 "$MASTER_DEPLOY"
     fi
-    # 运行参数主副本：优先从 v1.0.0 旧位置迁移，其次写默认值
+    # 运行参数主副本：优先从 v1.0.0 旧位置迁移（只取时区与密码），其次用向导值，最后写默认值
     if [ ! -f "$MASTER_ENV" ]; then
-        mkdir -p "$(dirname "$MASTER_ENV")"
-        if [ -f "$OLD_ENV" ]; then
-            cp "$OLD_ENV" "$MASTER_ENV"
-        else
-            {
-                echo "DSA_ALLOWED_CIDRS=${wizard_allowed_cidrs:-$DEFAULT_CIDRS}"
-                if [ "${wizard_net:-host}" = "bridge" ]; then
-                    echo "DSA_LISTEN=0.0.0.0:8080"
-                else
-                    echo "DSA_LISTEN=0.0.0.0:${wizard_port:-8080}"
-                fi
-                echo "TZ=${wizard_tz:-$DEFAULT_TZ}"
-                [ -n "${wizard_password:-}" ] && echo "DSA_PASSWORD=${wizard_password}"
-                true
-            } > "$MASTER_ENV"
+        SRC="$OLD_ENV"
+        TZ_LINE="$(grep -E '^TZ=' "$SRC" 2>/dev/null | tail -1 || true)"
+        PW_LINE="$(grep -E '^DSA_PASSWORD=' "$SRC" 2>/dev/null | tail -1 || true)"
+        [ -n "$PW_LINE" ] && PW_LINE="$(normalize_password_line "$PW_LINE")"
+        APP_TZ="${wizard_tz:-$DEFAULT_TZ}"
+        case "$APP_TZ" in *[!A-Za-z0-9_+\-/]*) APP_TZ="$DEFAULT_TZ" ;; esac
+        if [ -n "${wizard_password:-}" ] && [ -z "$(password_issue "$wizard_password")" ]; then
+            PW_LINE="$(password_env_line "$wizard_password")"
         fi
+        {
+            echo "${TZ_LINE:-TZ=$APP_TZ}"
+            [ -n "$PW_LINE" ] && echo "$PW_LINE"
+            true
+        } > "$MASTER_ENV"
         chmod 600 "$MASTER_ENV"
     fi
 }
 
 sync_to_target() {
-    MODE="$(grep -E '^NET_MODE=' "$MASTER_DEPLOY" 2>/dev/null | tail -1 | cut -d= -f2)"
-    BIND="$(grep -E '^BIND_PORT=' "$MASTER_DEPLOY" 2>/dev/null | tail -1 | cut -d= -f2)"
-    case "$MODE" in host|bridge) ;; *) MODE="host" ;; esac
-    case "$BIND" in ''|*[!0-9]*) BIND="8080" ;; esac
+    BIND="$(grep -E '^BIND_PORT=' "$MASTER_DEPLOY" 2>/dev/null | tail -1 | cut -d= -f2-)"
+    is_port "$BIND" || BIND="$DEFAULT_PORT"
 
     if [ -f "$MASTER_ENV" ] && [ -d "$(dirname "$TARGET_ENV")" ]; then
         cp "$MASTER_ENV" "$TARGET_ENV"
         chmod 600 "$TARGET_ENV"
     fi
     if [ -d "$(dirname "$TARGET_DOTENV")" ]; then
+        # 网关入口容器以应用包用户的身份运行；优先用飞牛给出的 TRIM_UID / TRIM_GID
         {
-            echo "# 由安装向导同步；模式与端口说明见 SUBMISSION.md"
-            echo "COMPOSE_PROFILES=$MODE"
+            echo "# 由生命周期脚本同步；说明见随包注释与 SUBMISSION.md"
             echo "BIND_PORT=$BIND"
+            echo "PUID=${TRIM_UID:-$(id -u)}"
+            echo "PGID=${TRIM_GID:-$(id -g)}"
         } > "$TARGET_DOTENV"
         chmod 644 "$TARGET_DOTENV"
     fi
 }
 
-# 若正在运行的容器与主副本不一致（如安装流程先用默认 host/8080 拉起，
-# 或用户在应用设置中改了端口/模式），则以同步后的最新参数重建；
-# 无变化时为 no-op，应用中心后续的启动流程幂等。
+# 若运行中的容器与当前配置不一致（如安装流程先用随包默认的 8080 拉起、旧版本升级后容器仍在、
+# 或应用设置改了端口但容器重建失败），则以同步后的最新参数重建；无变化时为 no-op，
+# 应用中心随后的启动流程幂等。
 reconcile_config() {
-    MODE="$(grep -E '^NET_MODE=' "$MASTER_DEPLOY" 2>/dev/null | tail -1 | cut -d= -f2)"
-    case "$MODE" in host|bridge) ;; *) MODE="host" ;; esac
-    WANT_LISTEN="$(grep -E '^DSA_LISTEN=' "$MASTER_ENV" 2>/dev/null | tail -1 | cut -d= -f2-)"
-    [ -n "$WANT_LISTEN" ] || WANT_LISTEN="0.0.0.0:8080"
-    cur_env="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER" 2>/dev/null)"
-    [ -n "$cur_env" ] || return 0
-    cur_mode="$(echo "$cur_env" | sed -n 's/^DSA_NET_MODE=//p' | head -1)"
-    cur_listen="$(echo "$cur_env" | sed -n 's/^DSA_LISTEN=//p' | head -1)"
-    if [ "$cur_mode" != "$MODE" ] || [ "${cur_listen:-0.0.0.0:8080}" != "$WANT_LISTEN" ]; then
+    BIND="$(grep -E '^BIND_PORT=' "$MASTER_DEPLOY" 2>/dev/null | tail -1 | cut -d= -f2-)"
+    is_port "$BIND" || BIND="$DEFAULT_PORT"
+    WANT_LISTEN="127.0.0.1:$BIND"
+    WANT_USER="$(sed -n 's/^PUID=//p' "$TARGET_DOTENV" 2>/dev/null | head -1):$(sed -n 's/^PGID=//p' "$TARGET_DOTENV" 2>/dev/null | head -1)"
+
+    cur_listen="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER" 2>/dev/null | sed -n 's/^DSA_LISTEN=//p' | head -1)"
+    cur_user="$(docker inspect -f '{{.Config.User}}' "$CONTAINER_GATEWAY" 2>/dev/null)"
+    if [ "$cur_listen" != "$WANT_LISTEN" ] || [ "$cur_user" != "$WANT_USER" ]; then
         LOG="${TRIM_TEMP_LOGFILE:-/dev/null}"
-        docker rm -f "$CONTAINER" >/dev/null 2>>"$LOG" || true
-        if ! (cd "${TRIM_APPDEST}/docker" && docker compose up -d) >>"$LOG" 2>&1; then
+        if ! (cd "${TRIM_APPDEST}/docker" && docker compose up -d --remove-orphans) >>"$LOG" 2>&1; then
             echo "reconcile_config: docker compose up 失败（见上方输出）" >>"$LOG"
         fi
     fi

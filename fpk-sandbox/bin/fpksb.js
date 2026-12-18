@@ -26,6 +26,9 @@ function die(msg) {
   process.exit(1);
 }
 
+// 不带值的长选项：其余长选项会把紧随其后的非 `-` 开头参数当作自己的值
+const BOOL_LONG_OPTS = new Set(['json', 'strict', 'force', 'no-check', 'list', 'deep', 'no-round']);
+
 function parseArgs(argv) {
   const opts = {};
   const rest = [];
@@ -35,7 +38,12 @@ function parseArgs(argv) {
     if (a.startsWith('--')) {
       const eq = a.indexOf('=');
       const key = eq === -1 ? a.slice(2) : a.slice(2, eq);
-      const val = eq === -1 ? (argv[i + 1] && !argv[i + 1].startsWith('--') && !argv[i + 1].startsWith('-') ? argv[++i] : true) : a.slice(eq + 1);
+      const val =
+        eq !== -1
+          ? a.slice(eq + 1)
+          : BOOL_LONG_OPTS.has(key) || !argv[i + 1] || argv[i + 1].startsWith('-')
+            ? true
+            : argv[++i];
       opts[key] = val;
     } else if (/^-[a-zA-Z]$/.test(a)) {
       const key = a.slice(1);
@@ -133,19 +141,24 @@ async function cmdInit(opts, rest) {
 async function cmdCheck(opts, rest) {
   const dir = path.resolve(rest[0] || '.');
   const result = await checkProject(dir);
+  // --strict：警告也视为失败（CI 里用来把「审核整改点」类警告变成硬约束）
+  const strict = opts.strict === true;
+  const failed = result.errors.length > 0 || (strict && result.warnings.length > 0);
   if (opts.json) {
     console.log(JSON.stringify(result, null, 2));
   } else {
     for (const n of result.notes) console.log(`\x1b[2mnote    ${n}\x1b[0m`);
     for (const w of result.warnings) console.log(`\x1b[33mwarning ${w}\x1b[0m`);
     for (const e of result.errors) console.log(`\x1b[31merror   ${e}\x1b[0m`);
-    const ok = result.errors.length === 0;
+    const ok = !failed;
     console.log(
       `\n${ok ? '\x1b[32m✓ 沙箱配置校验通过' : '\x1b[31m✗ 校验失败'}\x1b[0m ` +
-        `(errors=${result.errors.length}, warnings=${result.warnings.length}) — ${dir}`
+        `(errors=${result.errors.length}, warnings=${result.warnings.length}${strict ? ', strict' : ''}) — ${dir}`
     );
+    if (strict && result.warnings.length > 0 && result.errors.length === 0)
+      console.log('\x1b[31m--strict：存在警告，按失败处理\x1b[0m');
   }
-  process.exitCode = result.errors.length > 0 ? 1 : 0;
+  process.exitCode = failed ? 1 : 0;
 }
 
 async function cmdBuild(opts, rest) {
@@ -285,8 +298,9 @@ function usage() {
                      [--data-mount /app/data] [--data-share] [--dir out] [--force]
       生成完整沙箱配置项目骨架（manifest/privilege/resource/compose/cmd/wizard/icons）
 
-  fpksb check [dir] [--json]
-      校验沙箱配置（fnpack 清单 + 权限/资源/入口/端口一致性 + 图标/向导规范）
+  fpksb check [dir] [--json] [--strict]
+      校验沙箱配置（fnpack 清单 + 权限/资源/统一网关入口/端口与网络口径 + 图标/向导规范）
+      --strict：有警告也返回失败（CI 中把审核整改点类警告当作硬约束）
 
   fpksb build [dir] [-o file.fpk] [--packer auto|internal|fnpack] [--no-check]
       打包为 .fpk（auto：优先使用官方 fnpack，缺失时回退内置打包器）

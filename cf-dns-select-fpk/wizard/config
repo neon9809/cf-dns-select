@@ -1,53 +1,18 @@
 [
   {
-    "stepTitle": "网络模式",
+    "stepTitle": "内部端口",
     "items": [
       {
         "type": "tips",
-        "helpText": "host 网络：容器直接使用宿主网络栈，支持真实 IPv4 + IPv6 测速。端口映射：容器运行在桥接网络中，仅暴露所选端口，但 IPv6 测速不可用。切换模式提交后会自动重建容器使其生效。"
-      },
-      {
-        "type": "radio",
-        "field": "wizard_net",
-        "label": "选择应用的网络模式",
-        "initValue": "host",
-        "options": [
-          { "label": "host 网络（支持 IPv6 测速）", "value": "host" },
-          { "label": "端口映射（无 IPv6 测速）", "value": "bridge" }
-        ],
-        "rules": [
-          { "required": true, "message": "请选择网络模式" }
-        ]
-      }
-    ]
-  },
-  {
-    "stepTitle": "访问安全与端口",
-    "items": [
-      {
-        "type": "tips",
-        "helpText": "Dashboard 仅允许白名单内网段访问，修改提交后会自动重启应用容器使其生效。"
-      },
-      {
-        "type": "text",
-        "field": "wizard_allowed_cidrs",
-        "label": "允许访问的来源网段（CIDR，逗号分隔）",
-        "initValue": "192.168.0.0/16,10.0.0.0/8,172.16.0.0/12",
-        "rules": [
-          { "required": true, "message": "至少填写一个允许访问的网段" },
-          {
-            "pattern": "^\\d{1,3}(\\.\\d{1,3}){3}/\\d{1,2}(\\s*,\\s*\\d{1,3}(\\.\\d{1,3}){3}/\\d{1,2})*$",
-            "message": "请输入合法 CIDR 网段，多个用英文逗号分隔，例如 192.168.0.0/16"
-          }
-        ]
+        "helpText": "应用不映射对外端口，经飞牛统一网关访问；此端口只用于应用在本机内部监听（仅 IPv4 回环地址 127.0.0.1，不监听 IPv6），一般无需修改。修改提交后会自动重建容器使其生效。"
       },
       {
         "type": "text",
         "field": "wizard_port",
-        "label": "Dashboard 访问端口（100-65535）",
+        "label": "内部监听端口（100-65535）",
         "initValue": "8080",
         "rules": [
-          { "required": true, "message": "请填写监听端口" },
+          { "required": true, "message": "请填写内部监听端口" },
           {
             "pattern": "^([1-9]\\d{2,3}|[1-5]\\d{4}|6[0-4]\\d{3}|65[0-4]\\d{2}|655[0-2]\\d|6553[0-5])$",
             "message": "请输入 100-65535 之间的端口号"

@@ -20,6 +20,10 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
     -ldflags "-s -w -X main.version=${VERSION}" \
     -o /cf-dns-select .
 
+# 飞牛 fnOS 应用包专用的统一网关入口（反向代理）。通用 Docker 部署不会启动它。
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" \
+    -o /fnos-launcher ./fnos/cmd/fnos-launcher
+
 # ---- 运行阶段 ----
 FROM alpine:3.20
 
@@ -28,6 +32,7 @@ RUN apk add --no-cache ca-certificates tzdata && \
 
 WORKDIR /app
 COPY --from=builder /cf-dns-select /usr/local/bin/cf-dns-select
+COPY --from=builder /fnos-launcher /usr/local/bin/fnos-launcher
 COPY ip.txt ipv6.txt /app/
 
 # 数据目录：config.json 持久化在此

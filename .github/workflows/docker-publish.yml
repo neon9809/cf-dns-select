@@ -15,6 +15,10 @@ env:
   IMAGE_NAME: ${{ github.repository }}
   FPK_DIR: cf-dns-select-fpk
   FPK_OUT: dist/cf-dns-select.fpk
+  # 官方打包工具版本：V1.3.3 起支持开发者证书签名（未签名包不能提交上架）
+  FNPACK_VERSION: '1.3.4'
+  # fnpack-${FNPACK_VERSION}-linux-amd64 的 sha256：构建步骤会把签名私钥交给这个二进制，钉死校验和
+  FNPACK_SHA256: f1c8579c161b4dea79cbe193343a32a52b238a77312c73ade7672880408a0269
 
 jobs:
   build_and_push_image:
@@ -108,15 +112,43 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: 校验 FPK 沙箱配置
-        run: node fpk-sandbox/bin/fpksb.js check "${FPK_DIR}"
+      - name: 校验 FPK 沙箱配置（有警告即失败）
+        # 审核整改点（对外端口未限定 IPv4、自建 Docker 网桥、统一网关入口配置不完整）在 fpksb 里是警告：
+        # 发版时按硬约束处理，避免带着这些问题打出 Release
+        run: node fpk-sandbox/bin/fpksb.js check "${FPK_DIR}" --strict
 
-      - name: 校验已发布镜像存在
+      - name: 校验已发布镜像（存在、双架构、含统一网关入口程序）
         if: startsWith(github.ref, 'refs/tags/')
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
         run: |
           set -e
           TAG="${GITHUB_REF_NAME#v}"
-          docker buildx imagetools inspect "${REGISTRY}/${IMAGE_NAME}:${TAG}" >/dev/null
+          # 应用包声明 platform=all：镜像必须同时提供 amd64 与 arm64
+          docker buildx imagetools inspect --raw "${IMAGE}:${TAG}" > "${RUNNER_TEMP}/image-manifest.json"
+          python3 - "${RUNNER_TEMP}/image-manifest.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as f:
+              index = json.load(f)
+          have = sorted(
+              "%s/%s" % (m.get("platform", {}).get("os"), m.get("platform", {}).get("architecture"))
+              for m in index.get("manifests", [])
+          )
+          print("镜像平台:", " ".join(have) or "(单架构清单)")
+          missing = [p for p in ("linux/amd64", "linux/arm64") if p not in have]
+          if missing:
+              sys.exit("镜像缺少 %s，而应用包声明了 platform=all" % ", ".join(missing))
+          PY
+          # 应用包的编排依赖镜像里的两个程序：实际拉下来核对，并核对内置版本号与 git 标签一致
+          docker pull --quiet "${IMAGE}:${TAG}" >/dev/null
+          docker run --rm --entrypoint /bin/sh "${IMAGE}:${TAG}" -c \
+            'test -x /usr/local/bin/cf-dns-select && test -x /usr/local/bin/fnos-launcher'
+          GOT_VERSION="$(docker run --rm --entrypoint /usr/local/bin/cf-dns-select "${IMAGE}:${TAG}" -v)"
+          echo "镜像内置版本: ${GOT_VERSION}"
+          case "${GOT_VERSION}" in
+            *" ${GITHUB_REF_NAME}") ;;
+            *) echo "::error::镜像内置版本（${GOT_VERSION}）与 git 标签（${GITHUB_REF_NAME}）不一致"; exit 1 ;;
+          esac
 
       - name: 版本一致性检查（tag = manifest = compose image tags）
         if: startsWith(github.ref, 'refs/tags/')
@@ -157,15 +189,165 @@ jobs:
             exit 1
           fi
 
+      - name: 下载 fnpack（官方打包工具）
+        run: |
+          set -eo pipefail
+          mkdir -p "${RUNNER_TEMP}/fnpack"
+          FNPACK="${RUNNER_TEMP}/fnpack/fnpack"
+          curl -fsSL -o "${FNPACK}" "https://static2.fnnas.com/fnpack/fnpack-${FNPACK_VERSION}-linux-amd64"
+          # 后续步骤会把签名私钥交给这个二进制：校验和与版本号都必须对得上
+          echo "${FNPACK_SHA256}  ${FNPACK}" | sha256sum --check --strict
+          chmod +x "${FNPACK}"
+          "${FNPACK}" --help 2>&1 | grep -Fx "Version ${FNPACK_VERSION}"
+          # 同时供冒烟测试里的官方工具交叉校验使用
+          echo "FNPACK_BIN=${FNPACK}" >> "${GITHUB_ENV}"
+
       - name: 冒烟测试
         run: bash fpk-sandbox/test/run.sh
 
-      - name: 构建 .fpk 并生成校验和
+      - name: 构建 .fpk（有开发者证书则签名）
+        id: fpk
+        env:
+          FPK_SIGNING_KEY: ${{ secrets.FPK_SIGNING_KEY }}
+          FPK_SIGNING_CERT: ${{ secrets.FPK_SIGNING_CERT }}
         run: |
-          mkdir -p dist
-          node fpk-sandbox/bin/fpksb.js build "${FPK_DIR}" -o "${FPK_OUT}"
-          (cd dist && sha256sum cf-dns-select.fpk > SHA256SUMS.txt)
+          set -eo pipefail
+          SIGN_ARGS=(--nosign)
+          signed=false
+          if [ -n "${FPK_SIGNING_KEY}" ] && [ -n "${FPK_SIGNING_CERT}" ]; then
+            # fnpack 的 --key/--cert 只接受文件路径：把 Secret 落盘为临时文件，步骤结束即删除
+            KEY_FILE="$(mktemp)"; CRT_FILE="$(mktemp)"
+            chmod 600 "${KEY_FILE}" "${CRT_FILE}"
+            trap 'rm -f "${KEY_FILE}" "${CRT_FILE}"' EXIT
+            printf '%s' "${FPK_SIGNING_KEY}" > "${KEY_FILE}"
+            printf '%s' "${FPK_SIGNING_CERT}" > "${CRT_FILE}"
+            # Secret 是手工粘贴的：私钥与证书不配对、证书过期，要到上传开发者中心时才会暴露，这里提前拦截
+            if ! openssl pkey -in "${KEY_FILE}" -passin pass: -pubout -out "${RUNNER_TEMP}/key.pub" 2>/dev/null; then
+              echo "::error::secrets.FPK_SIGNING_KEY 无法解析为私钥，请确认粘贴了完整文件内容（含 BEGIN/END 行）"
+              exit 1
+            fi
+            if ! openssl x509 -in "${CRT_FILE}" -pubkey -noout > "${RUNNER_TEMP}/crt.pub" 2>/dev/null; then
+              echo "::error::secrets.FPK_SIGNING_CERT 无法解析为证书，请确认粘贴了完整文件内容（含 BEGIN/END 行）"
+              exit 1
+            fi
+            if ! cmp "${RUNNER_TEMP}/key.pub" "${RUNNER_TEMP}/crt.pub"; then
+              echo "::error::secrets.FPK_SIGNING_KEY 与 secrets.FPK_SIGNING_CERT 不配对：该私钥不是这张证书对应的私钥"
+              exit 1
+            fi
+            if ! openssl x509 -in "${CRT_FILE}" -noout -checkend 0; then
+              echo "::error::secrets.FPK_SIGNING_CERT 已过期，请到开发者中心续期后更新 Secret"
+              exit 1
+            fi
+            openssl x509 -in "${CRT_FILE}" -noout -checkend "$((30 * 24 * 3600))" \
+              || echo "::warning::开发者证书将在 30 天内过期，请及时续期并更新 secrets.FPK_SIGNING_CERT"
+            echo "签名证书有效期至：$(openssl x509 -in "${CRT_FILE}" -noout -enddate | cut -d= -f2)"
+            SIGN_ARGS=(--key "${KEY_FILE}" --cert "${CRT_FILE}")
+            signed=true
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "::error::未配置 secrets.FPK_SIGNING_KEY / FPK_SIGNING_CERT：未签名包不能提交上架，拒绝构建 Release 附件"
+            exit 1
+          else
+            echo "::warning::未配置 secrets.FPK_SIGNING_KEY / FPK_SIGNING_CERT：产出未签名包（仅本地调试，不能上架）"
+          fi
+
+          # fnpack 把 <appname>.fpk 输出到当前工作目录：在临时目录里构建，产物不落进源码目录
+          APPNAME="$(grep -E '^appname[[:space:]]*=' "${FPK_DIR}/manifest" | head -1 | sed -E 's/^appname[[:space:]]*=[[:space:]]*//' | tr -d '[:space:]')"
+          BUILD_DIR="$(mktemp -d)"
+          cp -a "${FPK_DIR}/." "${BUILD_DIR}/"
+          (cd "${BUILD_DIR}" && "${FNPACK_BIN}" build "${SIGN_ARGS[@]}" --directory "${BUILD_DIR}")
+          mkdir -p "$(dirname "${FPK_OUT}")"
+          mv "${BUILD_DIR}/${APPNAME}.fpk" "${FPK_OUT}"
+
+          echo "signed=${signed}" >> "${GITHUB_OUTPUT}"
+          if [ "${signed}" = true ]; then
+            echo "cert_sha256=$(openssl x509 -in "${CRT_FILE}" -outform der | sha256sum | cut -d' ' -f1)" >> "${GITHUB_OUTPUT}"
+          fi
           ls -l dist/
+
+      - name: 校验 .fpk 结构与签名
+        env:
+          SIGNED: ${{ steps.fpk.outputs.signed }}
+          CERT_SHA256: ${{ steps.fpk.outputs.cert_sha256 }}
+        run: |
+          set -eo pipefail
+          # tag 触发时包版本必须与 tag 一致；手动触发时只核对 manifest 自身
+          EXPECT_VERSION=""
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then EXPECT_VERSION="${GITHUB_REF_NAME#v}"; fi
+          export EXPECT_VERSION
+          python3 - <<'PY'
+          import hashlib, io, json, os, re, tarfile
+
+          fpk = os.environ["FPK_OUT"]
+          signed = os.environ["SIGNED"] == "true"
+          expect_ver = os.environ.get("EXPECT_VERSION", "")
+          cert_sha256 = os.environ.get("CERT_SHA256", "")
+
+          with tarfile.open(fpk) as t:
+              names = t.getnames()
+              for must in ("app.tgz", "manifest", "ICON.PNG", "ICON_256.PNG", "cmd/main",
+                           "config/privilege", "config/resource", "wizard/install", "wizard/config"):
+                  assert must in names, "缺少成员: " + must
+              # 生命周期脚本靠执行位运行，打包时丢失会直接导致应用装不上
+              for m in t.getmembers():
+                  if m.name.startswith("cmd/") and m.isfile():
+                      assert m.mode & 0o111, "缺少可执行位: " + m.name
+
+              mf = t.extractfile("manifest").read().decode()
+              appname = re.search(r"(?m)^appname\s*=\s*(\S+)", mf).group(1)
+              ver = re.search(r"(?m)^version\s*=\s*(\S+)", mf).group(1)
+              assert appname == "cf-dns-select", "appname 异常: " + appname
+              if expect_ver:
+                  assert ver == expect_ver, "包版本 %s 与 tag %s 不一致" % (ver, expect_ver)
+
+              app = t.extractfile("app.tgz").read()
+              assert app[:2] == b"\x1f\x8b", "app.tgz 必须是 gzip 压缩流"
+              chk = re.search(r"(?m)^checksum\s*=\s*([0-9a-f]{32})\s*$", mf)
+              if chk:
+                  assert chk.group(1) == hashlib.md5(app).hexdigest(), "manifest.checksum 与 app.tgz 不一致"
+
+              with tarfile.open(fileobj=io.BytesIO(app), mode="r:gz") as inner:
+                  inner_names = inner.getnames()
+                  compose = inner.extractfile("docker/docker-compose.yaml").read().decode()
+                  ui_config = inner.extractfile("ui/config").read().decode()
+              for must in ("docker/docker-compose.yaml", "docker/.env", "docker/env/app.env", "ui/config"):
+                  assert must in inner_names, "app.tgz 缺少: " + must
+              assert (":" + ver) in compose, "compose 镜像标签未固定为 :%s" % ver
+
+              # 本包只经飞牛统一网关访问，不映射对外端口。以下是审核口径，逐条核对，防止以后被改坏。
+              ui = json.loads(ui_config)[".url"]
+              assert list(ui) == ["cf-dns-select.main"], "应只有一个统一网关入口: %s" % list(ui)
+              entry = ui["cf-dns-select.main"]
+              assert entry.get("gatewayPrefix") == "/app/cf-dns-select", entry
+              assert entry.get("gatewaySocket") == "app.sock", entry
+              assert not entry.get("port"), "统一网关入口不应声明 port: %s" % entry
+              assert not re.search(r"(?m)^service_port\s*=", mf), "只经统一网关访问的应用不应声明 service_port"
+
+              assert not re.search(r"(?m)^\s*ports:\s*$", compose), "本包不映射对外端口，compose 不应出现 ports"
+              assert not re.search(r"(?m)^networks:\s*$", compose), "本包不应定义 Docker 网络（不自建网桥）"
+              assert compose.count("network_mode: host") == compose.count("container_name:"), "每个服务都应是 host 网络"
+              assert re.search(r'DSA_LISTEN:\s*"?127\.0\.0\.1:', compose), "应用本体应只监听 IPv4 回环地址 127.0.0.1"
+              assert 'DSA_ALLOWED_CIDRS: "127.0.0.1/32"' in compose, "来源白名单应固定为 IPv4 回环地址"
+              assert "${TRIM_APPDEST}:/app/target" in compose, "统一网关入口必须挂载 ${TRIM_APPDEST}"
+              assert "/usr/local/bin/fnos-launcher" in compose and "FNOS_SOCKET: /app/target/app.sock" in compose, \
+                  "缺少统一网关入口 service"
+
+              if signed:
+                  for must in ("META-INF/signature.json", "META-INF/checksums.json", "META-INF/developer.crt"):
+                      assert must in names, "签名包缺少: " + must
+                  sig = json.loads(t.extractfile("META-INF/signature.json").read().decode())
+                  assert sig.get("certificate_sha256") == cert_sha256, "签名引用的证书不是 secrets.FPK_SIGNING_CERT"
+                  print("签名校验通过：certificate_sha256 =", cert_sha256)
+              else:
+                  print("未签名包（仅本地调试，不能上架）")
+
+              print("OK %s: appname=%s version=%s, 外层 %d 个成员, app.tgz %d 项"
+                    % (fpk, appname, ver, len(names), len(inner_names)))
+          PY
+
+      - name: 生成校验和
+        run: |
+          (cd dist && sha256sum cf-dns-select.fpk > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
 
       - name: 上传构建产物
         uses: actions/upload-artifact@v4

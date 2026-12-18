@@ -1,29 +1,41 @@
-# 网络模式说明：
-#   两个 service 分别属于 host / bridge profile，由 compose 同目录 .env 中的
-#   COMPOSE_PROFILES 选择（安装向导同步），同一时刻只会创建其中一个容器，
-#   容器名统一为 cf-dns-select，便于日志查看与状态检查。
-
-# 项目名必须与应用中心 config/resource 声明的 docker-project 名称一致，
-# 否则生命周期脚本里的 docker compose up/down 会作用到错误项目，
-# env 文件更新后容器无法重建（向导端口不生效）。
+# 飞牛应用包编排：Dashboard 不映射对外端口，对外访问全部经飞牛统一网关。
+#
+# 两个容器共用同一镜像：
+#   cf-dns-select          应用本体。host 网络（IPv4/IPv6 测速需要真实网络栈），Dashboard 只监听本机回环；
+#   cf-dns-select-gateway  统一网关入口（镜像内的 fnos-launcher）。在应用目录下创建 app.sock，
+#                          把网关转来的 /app/cf-dns-select/… 反向代理到应用本体。
+#
+# 网络口径（应用审核关注点）：
+#   - 没有 ports 映射，宿主机上不出现任何对外监听端口；
+#   - 应用只监听 IPv4 回环地址 127.0.0.1，不监听 IPv6（不会出现公网 IPv6 端口）；
+#   - 两个容器都是 host 网络，本文件不定义任何 networks，Compose 不会创建 Docker 网桥
+#     （既不自建网桥，也无需接入 trim-default）。
+#
+# 通用 Docker 部署（仓库自带的 docker-compose.yml）不使用本文件，仍然直接访问应用端口。
+#
+# 项目名必须与应用中心 config/resource 声明的 docker-project 名称一致，否则生命周期脚本里的
+# docker compose up 会作用到错误的项目，配置更新后容器无法重建。
 name: cf-dns-select
 
 services:
   cf-dns-select:
-    profiles: ["host"]
-    image: ghcr.io/neon9809/cf-dns-select:0.3.4
+    image: ghcr.io/neon9809/cf-dns-select:0.4.0
     container_name: cf-dns-select
     restart: unless-stopped
-    # host 模式：直接继承宿主网络栈（IPv4/IPv6 测速需要），
-    # Dashboard 监听宿主端口 = 向导端口（写入 env/app.env 的 DSA_LISTEN）。
-    # 注意：ports 映射对 host 模式无效，改端口请改 env_file 中的 DSA_LISTEN。
+    # host 模式：直接继承宿主网络栈。Dashboard 只监听 127.0.0.1，局域网访问不到这个端口；
+    # 端口来自 .env 的 BIND_PORT（与向导一致），只有网关入口容器经回环地址访问它。
     network_mode: host
     env_file:
       - ${TRIM_APPDEST}/docker/env/app.env
     environment:
+      # environment 的优先级高于 env_file：监听地址与来源白名单在这里固定，
+      # 不随包携带的 app.env（以及旧版本遗留的主副本）变化
+      DSA_LISTEN: "127.0.0.1:${BIND_PORT:-8080}"
+      # 只监听 IPv4 回环地址，来源白名单也只放行 IPv4 回环（网关入口容器与本容器同在 host 网络，
+      # 应用看到的来源 IP 恒为 127.0.0.1）
+      DSA_ALLOWED_CIDRS: "127.0.0.1/32"
       DSA_CONFIG: /app/data/config.json
       DSA_COLO_IP_DB: /app/data/colo_ip_db.json
-      DSA_NET_MODE: host
     volumes:
       - ${TRIM_PKGVAR}/data:/app/data
     logging:
@@ -32,24 +44,33 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  cf-dns-select-bridge:
-    profiles: ["bridge"]
-    image: ghcr.io/neon9809/cf-dns-select:0.3.4
-    container_name: cf-dns-select
+  cf-dns-select-gateway:
+    image: ghcr.io/neon9809/cf-dns-select:0.4.0
+    container_name: cf-dns-select-gateway
     restart: unless-stopped
-    # bridge 模式：端口映射访问；受 NAT 限制，IPv6 测速不可用。
-    # 宿主机端口来自 .env 的 BIND_PORT（与向导端口一致），容器内固定 8080。
-    ports:
-      - "${BIND_PORT:-8080}:8080"
-    env_file:
-      - ${TRIM_APPDEST}/docker/env/app.env
+    # 应用目录（下方挂载为 /app/target）归应用包用户所有：以包用户身份运行，才有权在其中创建
+    # app.sock。镜像默认用户是 uid 1000；优先用飞牛提供的 TRIM_UID / TRIM_GID，
+    # 取不到时回退到 .env 的 PUID / PGID（由生命周期脚本按包用户写入）。
+    user: "${TRIM_UID:-${PUID:-1000}}:${TRIM_GID:-${PGID:-1000}}"
+    # 与应用本体同在 host 网络，经回环地址访问它
+    network_mode: host
+    entrypoint: ["/usr/local/bin/fnos-launcher"]
     environment:
-      DSA_LISTEN: 0.0.0.0:8080
-      DSA_NET_MODE: bridge
-      DSA_CONFIG: /app/data/config.json
-      DSA_COLO_IP_DB: /app/data/colo_ip_db.json
+      # 飞牛统一网关连接的是宿主机 ${TRIM_APPDEST}/app.sock
+      FNOS_SOCKET: /app/target/app.sock
+      FNOS_UPSTREAM: "http://127.0.0.1:${BIND_PORT:-8080}"
+      FNOS_PREFIX: /app/cf-dns-select
     volumes:
-      - ${TRIM_PKGVAR}/data:/app/data
+      - ${TRIM_APPDEST}:/app/target
+    depends_on:
+      - cf-dns-select
+    healthcheck:
+      # 经 socket 探测应用是否就绪；应用没起来时入口返回 503 提示页
+      test: ["CMD", "/usr/local/bin/fnos-launcher", "-check"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     logging:
       driver: json-file
       options:

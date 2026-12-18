@@ -7,9 +7,12 @@
  *   2. manifest field rules
  *   3. config/privilege — least-privilege run-as model
  *   4. config/resource — docker-project / data-share declarations
- *   5. app/ui/config — desktop entry consistency
+ *   5. app/ui/config — desktop entry consistency, unified-gateway entries
+ *      (gatewayPrefix / gatewaySocket vs the ${TRIM_APPDEST} mount in compose)
  *   6. docker-compose — container_name, port mapping vs manifest.service_port,
- *      network_mode conflicts
+ *      network_mode conflicts; review rules for fnOS store approval: published
+ *      ports must bind an IPv4 host address only, and no self-created Docker
+ *      network (bridge via the system default `trim-default`, external)
  *   7. cmd/* lifecycle scripts — status handling, exec bits
  *   8. wizard files — JSON schema-ish validation and TRIM_ prefix guard
  *   9. icons — PNG signature, dimensions (64/256), size limit
@@ -193,6 +196,8 @@ async function checkProject(dir, opts = {}) {
   // --------------------------------------------------------------- ui entry
   const uidirName = (mf && mf.desktop_uidir) || 'ui';
   const uiDir = path.join(dir, 'app', uidirName);
+  // 统一网关入口声明的 socket，compose 部分据此核对应挂载
+  const gatewaySockets = [];
   if (!isDir(uiDir) && mf.desktop_applaunchname) E(`desktop_uidir 不存在: app/${uidirName}/`);
   if (exists(path.join(uiDir, 'config'))) {
     let ui;
@@ -218,6 +223,26 @@ async function checkProject(dir, opts = {}) {
             }
           }
           if (en.type && !['iframe', 'url'].includes(en.type)) W(`入口 ${id} type="${en.type}" 不是 iframe/url`);
+
+          // 统一网关入口：网关把 gatewayPrefix 下的请求转发到应用 target 目录下的 gatewaySocket
+          if (en.gatewayPrefix || en.gatewaySocket) {
+            gatewaySockets.push({ id, socket: String(en.gatewaySocket || ''), prefix: String(en.gatewayPrefix || '') });
+            if (!en.gatewayPrefix) E(`入口 ${id} 声明了 gatewaySocket 却缺少 gatewayPrefix`);
+            if (!en.gatewaySocket) E(`入口 ${id} 声明了 gatewayPrefix 却缺少 gatewaySocket（如 app.sock）`);
+            else if (/[\\/]/.test(String(en.gatewaySocket)))
+              E(`入口 ${id} gatewaySocket="${en.gatewaySocket}" 只能填 Socket 文件名（位于应用 target 目录下）`);
+            if (en.gatewayPrefix) {
+              if (!/^\/app\/[^/]+(\/[^.]*)?$/.test(String(en.gatewayPrefix)) || String(en.gatewayPrefix).includes('.'))
+                W(`入口 ${id} gatewayPrefix="${en.gatewayPrefix}" 应形如 /app/{appname}[/子路径]，且不要含点号`);
+              if (en.url && String(en.url) !== String(en.gatewayPrefix))
+                W(`入口 ${id} 的 url="${en.url}" 与 gatewayPrefix="${en.gatewayPrefix}" 不一致`);
+            }
+            if (en.port) N(`入口 ${id} 为统一网关入口：protocol/port 不参与网关路由，会被忽略`);
+            N(
+              `入口 ${id} 走统一网关（/app/… → 应用目录下的 ${en.gatewaySocket}）：` +
+                '请确认 os_min_version 覆盖支持统一网关的系统版本（参考实现使用 1.2.1200）'
+            );
+          }
         }
         if (mf.desktop_applaunchname && !ids.includes(mf.desktop_applaunchname))
           E(`manifest.desktop_applaunchname="${mf.desktop_applaunchname}" 未在 .url 中定义`);
@@ -240,13 +265,24 @@ async function checkProject(dir, opts = {}) {
   if (cPath) {
     const yaml = readText(cPath);
 
-    // 按 service 拆分（两空格缩进的顶层 service 块），用于逐服务检查网络/端口组合
+    // 按 service 拆分（两空格缩进的顶层 service 块），用于逐服务检查网络/端口组合。
+    // 只认 services: 块内部：遇到下一个顶层键（如 networks:）即结束，避免把网络名等当成 service。
     const serviceBlocks = (() => {
       const out = {};
       let cur = null;
+      let inServices = false;
       for (const ln of yaml.split(/\r?\n/)) {
-        if (/^services:\s*$/.test(ln)) continue;
+        if (/^services:\s*$/.test(ln)) {
+          inServices = true;
+          continue;
+        }
         if (/^\s*#/.test(ln) || !ln.trim()) continue;
+        if (inServices && /^[^\s#][^:]*:/.test(ln)) {
+          inServices = false;
+          cur = null;
+          continue;
+        }
+        if (!inServices) continue;
         const m = ln.match(/^ {2}([^\s#][^:]*):\s*(.*)$/);
         if (m && !/^ {3}/.test(ln)) {
           cur = m[1];
@@ -270,6 +306,92 @@ async function checkProject(dir, opts = {}) {
       const hasPorts = /^\s*ports:\s*$/m.test(b) && /^\s*-\s*\S+/.test(body.filter((l) => /^\s{6,}-/.test(l)).join('\n') || b);
       if (hasHost) anyHost = true;
       if (hasHost && hasPorts) E(`service "${name}" 同时存在 network_mode: host 与 ports 映射（host 模式不能映射端口）`);
+    }
+
+    // ---- 审核口径：监听端口只绑 IPv4；不自建 Docker 网桥 ------------------------------
+    // ports 未限定宿主机地址时，Docker 会同时在 IPv4 与 IPv6 上监听，飞牛审核会指出
+    // 「暴露了公网 IPv6 的端口」；未指定 network_mode 的服务会让 Compose 为项目自建网桥，
+    // 审核会要求论证其必要性——需要桥接时应接入系统默认的 trim-default（external: true）。
+    for (const [name, body] of Object.entries(serviceBlocks)) {
+      const lines = body.map((l) => l.replace(/\s+#.*$/, ''));
+      const ports = [];
+      for (let i = 0; i < lines.length; i++) {
+        const m = lines[i].match(/^(\s*)ports:\s*(.*)$/);
+        if (!m) continue;
+        const indent = m[1].length;
+        if (m[2].startsWith('[')) {
+          ports.push(...m[2].replace(/^\[|\]\s*$/g, '').split(',').map((s) => s.trim()).filter(Boolean));
+          continue;
+        }
+        let cur = null;
+        for (let j = i + 1; j < lines.length; j++) {
+          const ln = lines[j];
+          if (ln.trim() && ln.search(/\S/) <= indent) break;
+          const item = ln.match(/^(\s*)-\s*(.*)$/);
+          if (item && item[1].length === indent + 2) {
+            // 长写法（- target: 80 …）按对象收集；短写法（- "8080:80"）保持字符串
+            cur = /^[A-Za-z_]+:/.test(item[2]) ? {} : item[2].replace(/^["']|["']$/g, '');
+            if (typeof cur === 'object') {
+              const kv0 = item[2].match(/^([A-Za-z_]+):\s*(.*)$/);
+              cur[kv0[1]] = kv0[2];
+            }
+            ports.push(cur);
+            continue;
+          }
+          const kv = ln.match(/^\s+([A-Za-z_]+):\s*(.*)$/);
+          if (kv && cur && typeof cur === 'object') cur[kv[1]] = kv[2];
+        }
+      }
+      for (const p of ports) {
+        // 短写法把 ${VAR} 折叠成 V 后按冒号拆：≤2 段 = 没写宿主机地址（同时监听 IPv4 与 IPv6），
+        // 首段是点分十进制 = IPv4 地址，[::] 或其余 = IPv6 地址
+        const spec = typeof p === 'string' ? p : `- ${JSON.stringify(p)}`;
+        let kind;
+        if (typeof p === 'string') {
+          const s = p.replace(/\$\{[^}]*\}/g, 'V').replace(/\/(tcp|udp|sctp)$/i, '');
+          const parts = s.startsWith('[') ? [] : s.split(':');
+          kind = s.startsWith('[') ? 'v6' : parts.length <= 2 ? 'unset' : /^\d{1,3}(\.\d{1,3}){3}$/.test(parts[0]) ? 'v4' : 'v6';
+        } else {
+          const ip = String(p.host_ip || '').replace(/^["']|["']$/g, '');
+          kind = !ip ? 'unset-long' : ip.includes(':') ? 'v6' : 'v4';
+        }
+        if (kind === 'unset' || kind === 'unset-long')
+          W(`service "${name}" ports "${spec}" 未限定宿主机地址：Docker 会同时在 IPv4 与 IPv6 上监听，飞牛审核会指出「暴露了公网 IPv6 端口」。请写成 0.0.0.0:端口:容器端口（或指定内网 IPv4 地址），只监听 IPv4`);
+        else if (kind === 'v6')
+          W(`service "${name}" ports "${spec}" 显式监听 IPv6 地址：飞牛审核会指出「暴露了公网 IPv6 端口」，如无必要请改为 IPv4 地址`);
+      }
+    }
+    {
+      const declared = {};
+      const nl = yaml.split(/\r?\n/);
+      for (let i = 0; i < nl.length; i++) {
+        if (!/^networks:\s*$/.test(nl[i])) continue;
+        let net = null;
+        for (let j = i + 1; j < nl.length; j++) {
+          if (nl[j].trim() && nl[j].search(/\S/) === 0) break;
+          const key = nl[j].match(/^ {2}([^\s#][^:]*):\s*(.*)$/);
+          if (key) {
+            net = key[1];
+            declared[net] = { external: /^\s*(\{\s*)?(external:\s*true|name:\s*trim-default)/.test(key[2]) ? true : false };
+            continue;
+          }
+          const kv = nl[j].match(/^\s+(external|name):\s*(.*)$/);
+          if (kv && net) {
+            if (kv[1] === 'external' && kv[2] === 'true') declared[net].external = true;
+            if (kv[1] === 'name') declared[net].name = kv[2];
+          }
+        }
+      }
+      for (const [n, d] of Object.entries(declared)) {
+        if (!d.external)
+          W(`compose 定义了自有网络 "${n}"：会创建 Docker 网桥，飞牛审核会要求论证其必要性。需要桥接网络时请接入系统默认的 trim-default（声明 external: true）`);
+        else if (n === 'trim-default' || d.name === 'trim-default') N(`桥接网络接入系统默认的 trim-default，不自建网桥`);
+      }
+      const bridged = Object.entries(serviceBlocks)
+        .filter(([, body]) => !/^\s*network_mode:\s*\S/m.test(body.join('\n')))
+        .map(([n]) => n);
+      if (bridged.length && !Object.values(declared).some((d) => d.external && (d.name === 'trim-default')))
+        W(`service ${bridged.join('、')} 未指定 network_mode：Compose 会为项目自建网桥（<项目名>_default），飞牛审核会要求论证其必要性。请接入系统默认的 trim-default（networks.default 声明 external: true、name: trim-default），或改用 host 网络`);
     }
 
     // 镜像标签：latest 或缺省 tag 会导致同一 .fpk 不同时间装出不同内容，禁止
@@ -307,10 +429,23 @@ async function checkProject(dir, opts = {}) {
           E(`compose 使用变量 \${${v}}，但随包 .env 未提供默认值（安装早期插值将为空）`);
       }
     }
-    if (/^\s*ports:/m.test(yaml) && !/\$\{BIND_PORT\}|\\$\{TRIM_SERVICE_PORT\}/.test(yaml) && !anyHost && mf.service_port)
+    if (/^\s*ports:/m.test(yaml) && !/\$\{BIND_PORT\}|\$\{TRIM_SERVICE_PORT\}/.test(yaml) && !anyHost && mf.service_port)
       W('ports 映射未使用 ${TRIM_SERVICE_PORT} / 变量端口，宿主机端口可能与向导配置脱节');
     if (mf.service_port && anyHost && mf.checkport === 'true')
       N(`host 网络：checkport 将探测宿主机 ${mf.service_port} 端口，确认容器服务监听该端口`);
+
+    // 统一网关：宿主机网关连接的是 ${TRIM_APPDEST}/<gatewaySocket>。容器里的服务要在该目录下创建
+    // socket，必须把整个 ${TRIM_APPDEST} 挂载进容器（不能只挂子目录，socket 就在 target 根下）。
+    const mountsAppdest = /^\s*-\s*\$\{TRIM_APPDEST\}:\S+/m.test(yaml);
+    for (const g of gatewaySockets) {
+      if (!g.socket) continue;
+      if (!mountsAppdest)
+        E(`入口 ${g.id} 走统一网关，但 compose 没有把 \${TRIM_APPDEST} 挂载进容器（网关连接的是应用目录下的 ${g.socket}）`);
+      else if (!yaml.includes(g.socket))
+        E(`compose 未引用 ${g.socket}：入口 ${g.id} 的网关 socket 应由容器内的服务在该挂载目录下创建`);
+      if (g.prefix && !yaml.includes(g.prefix))
+        W(`compose 未出现网关前缀 ${g.prefix}：请确认容器内的服务按该前缀处理请求（或做去前缀转发）`);
+    }
     // env_file checks: files referenced via ${TRIM_APPDEST} must ship in the package;
     // ${TRIM_PKGVAR} paths may not exist when the stack is first started.
     const envRefs = [...yaml.matchAll(/^\s*-\s*(\$\{(TRIM_[A-Z_]+)\}(\/\S*?\.env))\s*$/gm)];

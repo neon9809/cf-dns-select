@@ -1,50 +1,134 @@
 #!/bin/bash
 # 升级完成后执行：包内 target/docker/ 下的 .env 与 env/app.env 已被新包默认值覆盖，
-# 这里把用户配置主副本重新同步过去。
+# 这里把用户配置主副本重新同步过去，并把旧版本的主副本整理成当前格式：
+#   - 0.3.x 的 deploy.conf 含 NET_MODE（host / 端口映射二选一）。现已不区分：
+#     Dashboard 只监听本机 IPv4 回环、经飞牛统一网关访问，只保留内部端口；
+#   - 0.3.x 的 app.env 含 DSA_LISTEN / DSA_ALLOWED_CIDRS，现由 docker-compose.yaml 固定，不再下发；
+#   - 0.3.x 的 DSA_PASSWORD 不加引号，含 $ # 引号等字符时会被 Compose 改写导致登录不上，
+#     现转成字面量写法（应用实际收到的密码不变）。
 # 兼容 v1.0.0：若运行参数主副本不存在，则从旧的 ${TRIM_PKGVAR}/env/app.env 迁移。
+#
+# 容器由应用中心在升级后重新拉起；新编排与应用本体、网关入口两个容器对应。
 
 set -e
 
-CONTAINER="cf-dns-select"
 MASTER_ENV="${TRIM_PKGETC}/app.env"
 MASTER_DEPLOY="${TRIM_PKGETC}/deploy.conf"
 TARGET_ENV="${TRIM_APPDEST}/docker/env/app.env"
 TARGET_DOTENV="${TRIM_APPDEST}/docker/.env"
 OLD_ENV="${TRIM_PKGVAR}/env/app.env"
+CONTAINER="cf-dns-select"
+
+DEFAULT_PORT="8080"
+DEFAULT_TZ="Asia/Shanghai"
+
+# ---- 登录密码在 env 文件中的写法（各生命周期脚本各存一份，保持一致） -----------------
+# Compose 解析 env_file 时，不带引号的值会去掉首尾空白与成对引号、截掉 " #" 起的注释、展开 $ 变量，
+# 密码里带这些字符就会「设置了却登录不上」。因此密码统一写成字面量：
+#   - 不含单引号：'…'（引号内按字节原样，不做任何转义）；
+#   - 含单引号："…"（要求不含 " \ $，这三个字符在双引号内会被转义或展开）。
+# 两种写法都不能以反斜杠结尾（结尾的 \" 或 \' 会被当成转义的引号）。
+password_issue() {   # 密码可安全写入时无输出并返回 0；否则输出原因并返回 1
+    case "$1" in
+        *$'\n'*|*$'\r'*) echo "登录密码不能包含换行。" ; return 1 ;;
+        *\\)             echo "登录密码不能以反斜杠（\）结尾，请更换。" ; return 1 ;;
+    esac
+    case "$1" in
+        *\'*)
+            case "$1" in
+                *\"*|*\\*|*\$*)
+                    echo "登录密码同时含有单引号与双引号、反斜杠或 \$，无法安全保存，请更换。" ; return 1 ;;
+            esac ;;
+    esac
+    return 0
+}
+
+password_env_line() {   # 输出 DSA_PASSWORD=… 一行；调用前须通过 password_issue 校验
+    case "$1" in
+        *\'*) printf 'DSA_PASSWORD="%s"\n' "$1" ;;
+        *)     printf "DSA_PASSWORD='%s'\n" "$1" ;;
+    esac
+}
+
+legacy_password_value() {   # 把 0.3.x 不加引号的 DSA_PASSWORD 原文换算成应用当时实际收到的密码
+    # 即 Compose 对不带引号值的解析结果：去首部空白，截掉 " #" 起的注释与尾部空白。
+    # 含 $ 的旧密码取决于当时的环境变量，无法还原，按原文保留。
+    local v=$1
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%% #*}"
+    v="${v%"${v##*[![:space:]]}"}"
+    printf '%s' "$v"
+}
+
+normalize_password_line() {   # $1 = 主副本里的 DSA_PASSWORD=… 行；输出当前写法的同一行
+    local v=${1#DSA_PASSWORD=}
+    case "$v" in
+        \'*|\"*) printf '%s\n' "$1" ; return ;;    # 以引号开头：Compose 本就按字面量解析，原样保留
+    esac
+    v="$(legacy_password_value "$v")"
+    [ -n "$v" ] || return 0
+    if [ -z "$(password_issue "$v")" ]; then
+        password_env_line "$v"
+    else
+        printf '%s\n' "$1"                          # 无法安全表示的旧密码保持原样
+    fi
+}
+
+is_port() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$1" -ge 100 ] && [ "$1" -le 65535 ]
+}
+
+mkdir -p "$(dirname "$MASTER_ENV")" "$(dirname "$MASTER_DEPLOY")"
 
 if [ ! -f "$MASTER_ENV" ] && [ -f "$OLD_ENV" ]; then
-    mkdir -p "$(dirname "$MASTER_ENV")"
     cp "$OLD_ENV" "$MASTER_ENV"
     chmod 600 "$MASTER_ENV"
 fi
 
-# 旧版本无 deploy.conf 时按 host 模式初始化（与历史行为一致）
-if [ ! -f "$MASTER_DEPLOY" ]; then
-    mkdir -p "$(dirname "$MASTER_DEPLOY")"
-    {
-        echo "NET_MODE=host"
-        echo "BIND_PORT=$(grep -E '^DSA_LISTEN=' "$MASTER_ENV" 2>/dev/null | tail -1 | sed -E 's/^DSA_LISTEN=.*://' | grep -E '^[0-9]+$' || echo 8080)"
-    } > "$MASTER_DEPLOY"
-    chmod 600 "$MASTER_DEPLOY"
+# ---- 端口：deploy.conf 的 BIND_PORT → 旧版 app.env 的 DSA_LISTEN 端口 → 默认值
+PORT="$(grep -E '^BIND_PORT=' "$MASTER_DEPLOY" 2>/dev/null | tail -1 | cut -d= -f2-)"
+if ! is_port "$PORT"; then
+    PORT="$(grep -E '^DSA_LISTEN=' "$MASTER_ENV" 2>/dev/null | tail -1 | sed -E 's/^DSA_LISTEN=.*://' | grep -E '^[0-9]+$' || true)"
 fi
-
-MODE="$(grep -E '^NET_MODE=' "$MASTER_DEPLOY" | tail -1 | cut -d= -f2)"
-BIND="$(grep -E '^BIND_PORT=' "$MASTER_DEPLOY" | tail -1 | cut -d= -f2)"
-case "$MODE" in host|bridge) ;; *) MODE="host" ;; esac
-case "$BIND" in ''|*[!0-9]*) BIND="8080" ;; esac
-
-mkdir -p "$(dirname "$TARGET_ENV")" "$(dirname "$TARGET_DOTENV")"
-
-if [ -f "$MASTER_ENV" ]; then
-    cp "$MASTER_ENV" "$TARGET_ENV"
-    chmod 600 "$TARGET_ENV"
+if ! is_port "$PORT"; then
+    PORT="$DEFAULT_PORT"
 fi
+printf 'BIND_PORT=%s\n' "$PORT" > "$MASTER_DEPLOY"
+chmod 600 "$MASTER_DEPLOY"
 
+# ---- 运行参数：只保留时区与密码，其余（旧版的监听地址、来源网段）不再下发
+TZ_LINE="$(grep -E '^TZ=' "$MASTER_ENV" 2>/dev/null | tail -1 || true)"
+PW_LINE="$(grep -E '^DSA_PASSWORD=' "$MASTER_ENV" 2>/dev/null | tail -1 || true)"
+[ -n "$PW_LINE" ] && PW_LINE="$(normalize_password_line "$PW_LINE")"
 {
-    echo "# 由安装向导同步；模式与端口说明见 SUBMISSION.md"
-    echo "COMPOSE_PROFILES=$MODE"
-    echo "BIND_PORT=$BIND"
+    echo "${TZ_LINE:-TZ=$DEFAULT_TZ}"
+    [ -n "$PW_LINE" ] && echo "$PW_LINE"
+    true
+} > "$MASTER_ENV.tmp"
+chmod 600 "$MASTER_ENV.tmp"
+mv "$MASTER_ENV.tmp" "$MASTER_ENV"
+
+# ---- 同步到 compose 引用路径（PUID / PGID：网关入口容器以包用户身份运行）
+PUID="${TRIM_UID:-$(id -u)}"
+PGID="${TRIM_GID:-$(id -g)}"
+mkdir -p "$(dirname "$TARGET_ENV")" "$(dirname "$TARGET_DOTENV")"
+cp "$MASTER_ENV" "$TARGET_ENV"
+chmod 600 "$TARGET_ENV"
+{
+    echo "# 由生命周期脚本同步；说明见随包注释与 SUBMISSION.md"
+    echo "BIND_PORT=$PORT"
+    echo "PUID=$PUID"
+    echo "PGID=$PGID"
 } > "$TARGET_DOTENV"
 chmod 644 "$TARGET_DOTENV"
+
+# ---- 清理不属于当前编排的旧容器
+# 0.3.x 的端口映射模式下，应用容器建在 cf-dns-select-bridge 服务下。新编排里已没有这个服务，Compose 会把它
+# 当作孤儿原样保留，而新服务要用的容器名同样是 cf-dns-select —— 不清理的话新容器会因重名创建失败。
+OLD_SVC="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$CONTAINER" 2>/dev/null || true)"
+if [ -n "$OLD_SVC" ] && [ "$OLD_SVC" != "cf-dns-select" ]; then
+    docker rm -f "$CONTAINER" >>"${TRIM_TEMP_LOGFILE:-/dev/null}" 2>&1 || true
+fi
 
 exit 0

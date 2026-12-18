@@ -32,7 +32,8 @@ if [ -z "$FNPACK" ]; then
 fi
 if [ -n "$FNPACK" ]; then
   cp -r "$WORK/demo" "$WORK/demo-official"
-  (cd "$WORK/demo-official" && "$FNPACK" build >/dev/null)
+  # --nosign：这里只对比未签名包的格式；fnpack V1.3.3+ 在未导入证书时默认构建会直接失败
+  (cd "$WORK/demo-official" && "$FNPACK" build --nosign >/dev/null)
   # 官方包与我们包的外层成员集合必须一致
   python3 - "$WORK/demo-official/demo.fpk" "$WORK/demo.fpk" <<'PY'
 import sys, tarfile

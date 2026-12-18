@@ -37,12 +37,15 @@ fpksb init my-app --image ghcr.io/example/my-app:latest \
 ```
 
 选项：`--port` 服务端口；`--net host|bridge`（host 直接继承宿主网络栈，适合 IPv6 测速类应用；
-bridge 用 `${TRIM_SERVICE_PORT}` 做端口映射）；`--container-name`；`--data-mount /app/data`
+bridge 做端口映射，生成 `0.0.0.0:${TRIM_SERVICE_PORT}:容器端口` 并接入系统默认网桥 `trim-default`）；
+`--container-name`；`--data-mount /app/data`
 把应用沙箱 var 目录挂进容器做持久化；`--data-share` 额外声明用户可见共享目录；
 `--platform all|x86|arm`；`--display-name/--desc/--maintainer`。
 
 生成内容：`manifest`、`config/privilege`、`config/resource`、`app/docker/docker-compose.yaml`、
 `app/ui/config` 与图标、全套 `cmd/*` 生命周期脚本、空 `wizard/`。
+不映射对外端口的统一网关入口应用（参考 `cf-dns-select-fpk`）需要手工调整：入口配置加
+`gatewayPrefix` / `gatewaySocket`，compose 增加入口 service 并挂载 `${TRIM_APPDEST}`。
 
 ### `fpksb check [dir]` — 校验沙箱配置
 
@@ -52,14 +55,22 @@ bridge 用 `${TRIM_SERVICE_PORT}` 做端口映射）；`--container-name`；`--d
 2. manifest 字段规范（appname/version/platform/service_port 等）
 3. privilege 最小权限模型（root 运行告警）
 4. resource 声明与实际文件对应（docker-project 路径存在且有 compose；data-share 顶级目录名）
-5. 桌面入口一致性（入口 ID 前缀、图标存在性、端口与 manifest 一致、desktop_applaunchname 有效）
+5. 桌面入口一致性（入口 ID 前缀、图标存在性、端口与 manifest 一致、desktop_applaunchname 有效）；
+   统一网关入口的 `gatewayPrefix` / `gatewaySocket` 规范（socket 只填文件名、公开路径不带点号等）
 6. compose 一致性（container_name 缺失告警、host 与 ports 冲突、`${TRIM_SERVICE_PORT}` 使用、
-   env_file 是否有生成逻辑）
+   env_file 是否有生成逻辑、镜像标签固定；统一网关入口必须把 `${TRIM_APPDEST}` 挂进容器并引用
+   socket 文件名）。**应用审核的网络口径**也在这里检查：
+   - `ports` 未限定宿主机地址、或显式监听 IPv6 地址 → 警告（审核整改点「暴露了公网 IPv6 的端口」），
+     应写成 `0.0.0.0:端口:容器端口` 只监听 IPv4；
+   - 定义了自有网络、或服务未指定 `network_mode` 而未接入系统默认网桥 → 警告
+     （审核会要求论证自建 Docker 网桥的必要性），应接入 `trim-default`（`external: true`）。
 7. cmd/main 必须处理 `status` 且返回 0/3；禁 curl|bash
 8. wizard JSON 结构、已知字段类型、TRIM_ 保留前缀检查
 9. 图标 PNG 尺寸（64/256）与 1MB 上限
 
-`--json` 输出机器可读结果，便于 CI。
+`--json` 输出机器可读结果，便于 CI。`--strict` 让警告也返回失败（退出码 1）——CI 里用它把
+「审核整改点」类警告（对外端口未限定 IPv4、自建 Docker 网桥等）当作硬约束：
+警告不会阻止打包，带着它们发出去的包却会被审核退回。
 
 ### `fpksb build [dir] [-o out.fpk] [--packer auto|internal|fnpack]`
 
