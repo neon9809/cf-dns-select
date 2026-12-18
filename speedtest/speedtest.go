@@ -76,6 +76,10 @@ type Result struct {
 	Colo      string  `json:"colo,omitempty"`
 	Sent      int     `json:"sent"`
 	Received  int     `json:"received"`
+	// Served 是域名校验的结论：true 表示能为全部托管域名提供服务；false 表示不能
+	// （如 Cloudflare 1034，原因见 ServeErr），不会写入 DNS；nil 表示未做校验。
+	Served   *bool  `json:"served,omitempty"`
+	ServeErr string `json:"serve_error,omitempty"`
 }
 
 // Run 执行一次完整测速，返回按最快排序的结果列表。

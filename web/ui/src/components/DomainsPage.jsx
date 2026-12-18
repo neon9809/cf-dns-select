@@ -36,23 +36,29 @@ export default function DomainsPage() {
       const r = await api('/api/domains/test', { method: 'POST', body: JSON.stringify({ domain: v }) });
       if (r.is_cloudflare) {
         setChecked(v);
-        setCheckResult({ ok: true, colo: r.colo, tls_ok: r.tls_ok, issuer: r.issuer, not_after: r.not_after });
+        setCheckResult({ ok: true, via: r.via, edgeIp: r.edge_ip, colo: r.colo, tls_ok: r.tls_ok, issuer: r.issuer, not_after: r.not_after });
       } else {
         setChecked(null);
-        setCheckResult({ ok: false, error: r.error });
+        // 没拿到应答说明是「没能检测出来」（网络不通、解析被污染等），而不是确认它不在 Cloudflare 上
+        setCheckResult({ ok: false, failed: !!r.error, error: r.error });
       }
     } catch (e) {
       setChecked(null);
-      setCheckResult({ ok: false, error: e.message });
+      setCheckResult({ ok: false, failed: true, error: e.message });
     } finally {
       setChecking(false);
     }
   };
 
-  const addDomain = async () => {
+  // force：检测未通过时仍然添加（有些托管在 Cloudflare 的域名从本机检测不出来）
+  const addDomain = async (force = false) => {
     const v = newDomain.trim();
     if (!v) return;
-    if (checked !== v) { toast('请先通过 Cloudflare 检测', true); return; }
+    if (checked !== v && !force) { toast('请先通过 Cloudflare 检测', true); return; }
+    if (force) {
+      const ok = await appConfirm('强制添加域名', '没能确认 ' + v + ' 由 Cloudflare 服务。如果它实际不在 Cloudflare 上，解析到 Cloudflare 节点后将无法访问。仍要添加吗？');
+      if (!ok) return;
+    }
     try {
       // 统一存储规范：CustomDomains 只存裸域名，包含子域记录在元数据中
       const r = await api('/api/domains', { method: 'POST', body: JSON.stringify({ domain: v }) });
@@ -102,7 +108,7 @@ export default function DomainsPage() {
 
       <div className="card">
         <h2>添加域名</h2>
-        <div className="card-sub">添加时将验证是否由 Cloudflare 运营</div>
+        <div className="card-sub">添加前会检测域名是否由 Cloudflare 服务；检测不通过也可以强制添加</div>
         <div style={{ display: 'flex', gap: 10 }}>
           <input
             type="text"
@@ -113,7 +119,7 @@ export default function DomainsPage() {
             onKeyDown={e => { if (e.key === 'Enter') addDomain(); }}
           />
           <button className="btn-ghost" disabled={checking} onClick={precheck}>检测</button>
-          <button className="btn-primary" disabled={checked !== newDomain.trim() || !newDomain.trim()} onClick={addDomain}>添加</button>
+          <button className="btn-primary" disabled={checked !== newDomain.trim() || !newDomain.trim()} onClick={() => addDomain()}>添加</button>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 14 }}>
           <label className="switch">
@@ -128,7 +134,9 @@ export default function DomainsPage() {
           {checkResult && checkResult.pending && <span className="hint">检测中...</span>}
           {checkResult && !checkResult.pending && checkResult.ok && (
             <>
-              <span className="badge ok">✓ 由 Cloudflare 服务{checkResult.colo ? ' · ' + checkResult.colo : ''}</span>{' '}
+              <span className="badge ok">
+                {'✓ 由 Cloudflare 服务' + (checkResult.via === 'edge' ? '（经节点 ' + checkResult.edgeIp + ' 向 Cloudflare 核实）' : checkResult.colo ? ' · ' + checkResult.colo : '')}
+              </span>{' '}
               {checkResult.tls_ok && (
                 <span className="badge">TLS 正常 · {checkResult.issuer || ''} · 有效期至 {checkResult.not_after || ''}</span>
               )}
@@ -136,8 +144,8 @@ export default function DomainsPage() {
           )}
           {checkResult && !checkResult.pending && !checkResult.ok && (
             <>
-              <span className="badge err">✗ 非 Cloudflare{checkResult.error ? ' · ' + checkResult.error : ''}</span>{' '}
-              <span className="hint">无法添加</span>
+              <span className="badge err">{checkResult.failed ? '✗ 检测失败' : '✗ 未检测到 Cloudflare 特征'}{checkResult.error ? ' · ' + checkResult.error : ''}</span>{' '}
+              <button className="btn-ghost btn-sm" onClick={() => addDomain(true)}>仍然添加</button>
             </>
           )}
         </div>

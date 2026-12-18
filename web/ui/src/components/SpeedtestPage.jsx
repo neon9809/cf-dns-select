@@ -5,6 +5,13 @@ import ColoSelect from './ColoSelect';
 
 const TRIGGER_NAMES = { manual: '手动', schedule: '定时', startup: '启动', watchdog: '守护' };
 
+// 各 IP 版本模式的说明（仅 IPv6 会写入 IPv6 地址，客户端网络必须支持）
+const IP_VERSION_HINTS = {
+  dual: 'IPv4 与 IPv6 节点一起测速、合并排名，按速度择优（速度相同再比丢包率和延迟）。',
+  ipv4: '只测试 IPv4 节点。',
+  ipv6: '只测试 IPv6 节点并写入 IPv6 地址：请确认运行本服务的机器和局域网设备都已启用 IPv6，否则这些域名将无法访问。',
+};
+
 export default function SpeedtestPage() {
   const [cfg, setCfg] = useState({});
   const [history, setHistory] = useState([]);
@@ -36,13 +43,18 @@ export default function SpeedtestPage() {
 
   const setField = (k, v) => setCfg(c => ({ ...c, [k]: v }));
 
-  // 每次修改自动保存（500ms 防抖，单字段提交；失败时回滚为服务端状态）
+  // 每次修改自动保存（500ms 防抖，单字段提交；失败时回滚为服务端状态）。
+  // 服务端会把个别字段规范化（如 write_count 收敛到 1~5），用回传的实际生效值回填输入框。
   const timers = useRef({});
   const scheduleSave = (field, value) => {
     clearTimeout(timers.current[field]);
     timers.current[field] = setTimeout(async () => {
       try {
-        await api('/api/config', { method: 'POST', body: JSON.stringify({ [field]: value }) });
+        const r = await api('/api/config', { method: 'POST', body: JSON.stringify({ [field]: value }) });
+        const effective = r.applied && r.applied[field];
+        // 仅当服务端改写了该值（如收敛范围）、且用户这期间没有继续修改时才回填，避免打断输入
+        // （数字输入框的本地状态是字符串，按字符串比较）
+        setCfg(c => (effective === value || String(c[field]) !== String(value)) ? c : { ...c, [field]: effective });
         setSaveState('已保存 ✓');
         setTimeout(() => setSaveState(''), 2000);
       } catch (e) {
@@ -141,16 +153,29 @@ export default function SpeedtestPage() {
       </div>
 
       <div className="card">
-        <h2>IPv6 测速</h2>
-        <div className="card-sub">是否使用 Cloudflare IPv6 节点</div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <label className="switch">
-            <input type="checkbox" checked={cfg.test_ipv6 !== false} onChange={onToggle('test_ipv6')} />
-            <span className="slider"></span>
-          </label>
-          <span style={{ fontSize: 13.5 }}>
-            启用 IPv6<small style={{ color: 'var(--text-tertiary)', marginLeft: 8 }}>请确认网络环境是否支持 IPv6</small>
-          </span>
+        <h2>IP 版本与写入数量</h2>
+        <div className="card-sub">哪些 Cloudflare 节点参与测速，以及每个域名写入几个 IP</div>
+        <div className="row2">
+          <div>
+            <label className="field-label">参与测速的 IP 版本</label>
+            <select
+              value={cfg.ip_version || 'dual'}
+              onChange={e => { setField('ip_version', e.target.value); scheduleSave('ip_version', e.target.value); }}
+            >
+              <option value="dual">双栈（IPv4 + IPv6 合并排名）</option>
+              <option value="ipv4">仅 IPv4</option>
+              <option value="ipv6">仅 IPv6</option>
+            </select>
+          </div>
+          <div>
+            <label className="field-label">每个域名写入的 IP 数量（1-5）</label>
+            <input type="number" min="1" max="5" value={cfg.write_count ?? 1} onChange={onInput('write_count', true)} />
+          </div>
+        </div>
+        <div className="hint">{IP_VERSION_HINTS[cfg.ip_version || 'dual']}</div>
+        <div className="hint">
+          写入多个 IP 时由 DNS 轮询返回，单个 IP 失效不影响访问。写入前会逐个校验候选 IP 能否为你的域名提供服务，
+          不能的（例如返回 Cloudflare 1034）会被跳过，并在任务详情里标出原因。
         </div>
       </div>
 
@@ -221,7 +246,12 @@ export default function SpeedtestPage() {
                   ? (h.results || []).map((r, j) => (
                     <tr key={j}>
                       <td>{j + 1}</td>
-                      <td className="mono">{r.ip}</td>
+                      <td className="mono">
+                        {r.ip}
+                        {r.served === false && r.serve_error !== '未校验' && (
+                          <span className="badge err" style={{ marginLeft: 8 }} title={r.serve_error}>不可用</span>
+                        )}
+                      </td>
                       <td>{r.delay_ms.toFixed(1)}</td>
                       <td>{r.speed_mbps.toFixed(2)}</td>
                       <td>{(r.loss_rate * 100).toFixed(0)}%</td>

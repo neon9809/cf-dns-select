@@ -136,13 +136,13 @@ body {
 
 /* ---------- 表单 ---------- */
 label.field-label { display: block; font-size: 12.5px; color: var(--text-secondary); margin: 12px 0 5px; }
-input[type=text], input[type=number], input[type=password] {
+input[type=text], input[type=number], input[type=password], select {
   width: 100%; padding: 9px 12px; border-radius: 10px;
   border: 1px solid var(--separator);
   background: var(--bg); color: var(--text); font: inherit; font-size: 14px;
   transition: border-color .15s ease, box-shadow .15s ease;
 }
-input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--accent) 22%, transparent); }
+input:focus, select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--accent) 22%, transparent); }
 .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
 .checkline { display: flex; flex-wrap: wrap; gap: 18px; margin-top: 14px; }

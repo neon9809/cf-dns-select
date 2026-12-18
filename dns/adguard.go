@@ -167,6 +167,12 @@ func (c *adguardClient) removeRewrite(e agRewrite) error {
 	return nil
 }
 
+// NeedsAdoption 实例上已有重写记录时需要用户确认：ReplaceRewrites 会清空整张重写表。
+func (c *adguardClient) NeedsAdoption() (bool, []RewriteEntry, error) {
+	list, err := c.ListRewrites()
+	return err == nil && len(list) > 0, list, err
+}
+
 // ReplaceRewrites 把实例的重写表完全重置为期望集合 want：
 // 先清空全部现有重写记录，再逐条写入期望集合。
 // 注意：清空的是整张重写表，实例上非本工具管理的重写规则也会被删除。

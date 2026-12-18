@@ -11,6 +11,13 @@ const PROVIDER_TYPES = [
   { value: 'mosdns', label: 'MosDNS（hosts 规则文件）', api: false },
 ];
 
+// 各文件型实例的规则文件示例路径（容器内）
+const RULES_FILE_HINTS = {
+  dnsmasq: '/etc/dnsmasq.d/cf-dns-select.hosts',
+  smartdns: '/etc/smartdns/cf-dns-select.conf',
+  mosdns: '/etc/mosdns/cf-dns-select.hosts',
+};
+
 export default function InstancesPage() {
   const [instances, setInstances] = useState([]);
   const [form, setForm] = useState({ name: '', type: 'adguard', url: '', username: '', password: '', rules_file: '', reload_cmd: '' });
@@ -94,7 +101,10 @@ export default function InstancesPage() {
       reload_cmd: form.reload_cmd,
       adopt,
     };
-    if (!body.url) { toast('请填写实例地址', true); return; }
+    const isAPI = PROVIDER_TYPES.find(t => t.value === body.type)?.api;
+    // 文件型实例没有地址可填，只校验规则文件路径
+    if (isAPI && !body.url) { toast('请填写实例地址', true); return; }
+    if (!isAPI && !body.rules_file) { toast('请填写受管规则文件路径', true); return; }
     try {
       const resp = await fetch('/api/instances', {
         method: 'POST',
@@ -102,20 +112,30 @@ export default function InstancesPage() {
         body: JSON.stringify(body),
       });
       const data = await resp.json().catch(() => ({}));
-      // 409：实例上已有重写规则，需二选一确认接管方式（关闭弹窗 = 放弃添加）
+      // 409：实例上已有内容，需确认接管方式（关闭弹窗 = 放弃添加）
       if (resp.status === 409 && data.rewrites) {
         const list = data.rewrites || [];
+        const isAPI = PROVIDER_TYPES.find(t => t.value === body.type)?.api;
+        // 没有可导入的规则，或现有记录只能替换（如 Technitium 上托管名字自己的记录）：只需确认是否覆盖
+        if (list.length === 0 || data.importable === false) {
+          const ok = await appConfirm(isAPI ? '替换现有记录' : '接管规则文件', data.error || '目标上已有内容，是否覆盖？');
+          if (!ok) return;
+          await addInstance('discard');
+          return;
+        }
         const lines = list.map(c => c.domain + '  →  ' + c.answer).join('\n');
         const choice = await appChoice(
-          '接管该实例的整张重写表',
-          '检测到该实例上已有 ' + list.length + ' 条重写规则。添加后本工具将清空整表并重新下发（测速最优 IP + 自定义重写）。现有规则如何处置？',
+          isAPI ? '接管该实例的整张重写表' : '接管规则文件',
+          isAPI
+            ? '检测到该实例上已有 ' + list.length + ' 条重写规则。添加后本工具将清空整表并重新下发（测速最优 IP + 自定义重写）。现有规则如何处置？'
+            : (data.error || '') + ' 文件里的地址规则如何处置？',
           lines,
           [
             { label: '保留到自定义重写', value: 'import', className: 'btn-primary' },
-            { label: '抛弃现有规则', value: 'discard', className: 'btn-danger' },
+            { label: isAPI ? '抛弃现有规则' : '直接覆盖（保留备份）', value: 'discard', className: 'btn-danger' },
           ]
         );
-        if (!choice) return; // 关闭弹窗 = 放弃添加
+        if (!choice) return;
         await addInstance(choice);
         return;
       }
@@ -129,24 +149,25 @@ export default function InstancesPage() {
     } catch (e) { toast(e.message, true); }
   };
 
-  const deleteInstance = async url => {
-    const ok = await appConfirm('删除实例', '确定删除实例 ' + url + ' ？');
+  const deleteInstance = async inst => {
+    const ok = await appConfirm('删除实例', '确定删除实例「' + inst.name + '」？');
     if (!ok) return;
     try {
-      await api('/api/instances', { method: 'DELETE', body: JSON.stringify({ url }) });
+      await api('/api/instances/' + encodeURIComponent(inst.id), { method: 'DELETE' });
       toast('实例已删除');
       await refreshInstances();
     } catch (e) { toast(e.message, true); }
   };
 
-  const syncInstance = async url => {
-    if (syncPolling.current.has(url)) { toast('该实例同步正在进行中...', true); return; }
+  const syncInstance = async inst => {
+    const { id } = inst;
+    if (syncPolling.current.has(id)) { toast('该实例同步正在进行中...', true); return; }
     try {
-      await api('/api/instances/sync?url=' + encodeURIComponent(url), { method: 'POST' });
+      await api('/api/instances/sync?id=' + encodeURIComponent(id), { method: 'POST' });
     } catch (e) { toast(e.message, true); return; }
     toast('同步任务已启动，正在后台执行...');
-    syncPolling.current.add(url);
-    setSyncing(s => ({ ...s, [url]: true }));
+    syncPolling.current.add(id);
+    setSyncing(s => ({ ...s, [id]: true }));
     try {
       // 轮询直到任务完成（最长 10 分钟）
       for (let i = 0; i < 120; i++) {
@@ -164,31 +185,34 @@ export default function InstancesPage() {
         }
       }
     } catch (e) { toast(e.message, true); }
-    syncPolling.current.delete(url);
-    setSyncing(s => ({ ...s, [url]: false }));
+    syncPolling.current.delete(id);
+    setSyncing(s => ({ ...s, [id]: false }));
     refreshInstances();
   };
 
-  const viewRewrites = async url => {
-    setRwModal({ url, sub: url + ' · 加载中...', list: [], filter: '', manual: [], manualDomain: '', manualAnswer: '' });
+  // 实例按 id 定位（文件型实例没有地址）；弹窗标题显示地址或规则文件路径
+  const viewRewrites = async inst => {
+    const { id } = inst;
+    const label = inst.url || inst.rules_file;
+    setRwModal({ id, sub: label + ' · 加载中...', list: [], filter: '', manual: [], manualDomain: '', manualAnswer: '' });
     try {
-      const r = await api('/api/rewrites?url=' + encodeURIComponent(url));
-      setRwModal(m => m && ({ ...m, list: r.rewrites || [], sub: url + ' · 共 ' + (r.rewrites || []).length + ' 条规则' }));
+      const r = await api('/api/rewrites?id=' + encodeURIComponent(id));
+      setRwModal(m => m && ({ ...m, list: r.rewrites || [], sub: label + ' · 共 ' + (r.rewrites || []).length + ' 条规则' }));
     } catch (e) {
-      setRwModal(m => m && ({ ...m, sub: url, error: e.message }));
+      setRwModal(m => m && ({ ...m, sub: label, error: e.message }));
     }
     // 该实例独有的手动重写表
     try {
-      const r = await api('/api/manual-rewrites?url=' + encodeURIComponent(url));
+      const r = await api('/api/manual-rewrites?id=' + encodeURIComponent(id));
       setRwModal(m => m && ({ ...m, manual: r.rewrites || [] }));
     } catch (e) { /* 静默 */ }
   };
 
   const addManualRewrite = async () => {
-    const { url, manualDomain, manualAnswer } = rwModal;
+    const { id, manualDomain, manualAnswer } = rwModal;
     if (!manualDomain.trim() || !manualAnswer.trim()) { toast('请填写域名与解析目标', true); return; }
     try {
-      const r = await api('/api/manual-rewrites?url=' + encodeURIComponent(url), {
+      const r = await api('/api/manual-rewrites?id=' + encodeURIComponent(id), {
         method: 'POST',
         body: JSON.stringify({ domain: manualDomain.trim(), answer: manualAnswer.trim() }),
       });
@@ -202,7 +226,7 @@ export default function InstancesPage() {
     try {
       const r = await api(
         '/api/manual-rewrites/' + encodeURIComponent(m.domain) + '?answer=' + encodeURIComponent(m.answer) +
-        '&url=' + encodeURIComponent(rwModal.url),
+        '&id=' + encodeURIComponent(rwModal.id),
         { method: 'DELETE' }
       );
       setRwModal(s => s && ({ ...s, manual: r.rewrites || [] }));
@@ -252,7 +276,7 @@ export default function InstancesPage() {
           <div className="row2">
             <div><label className="field-label">实例名称</label><input type="text" placeholder="如：主力 DNS 服务" value={form.name} onChange={e => onFormInput('name', e.target.value)} /></div>
             {PROVIDER_TYPES.find(t => t.value === pane)?.api && (
-              <div><label className="field-label">地址</label><input type="text" placeholder="例如: http://192.168.1.2:3000" value={form.url} onChange={e => onFormInput('url', e.target.value)} /></div>
+              <div><label className="field-label">地址</label><input type="text" placeholder={pane === 'technitium' ? '例如: http://192.168.1.2:5380' : '例如: http://192.168.1.2:3000'} value={form.url} onChange={e => onFormInput('url', e.target.value)} /></div>
             )}
           </div>
           {PROVIDER_TYPES.find(t => t.value === pane)?.api ? (
@@ -263,14 +287,24 @@ export default function InstancesPage() {
                 )}
                 <div><label className="field-label">{pane === 'technitium' ? 'API Token' : '密码'}</label><input type={pane === 'technitium' ? 'text' : 'password'} autoComplete="new-password" placeholder={pane === 'technitium' ? 'Technitium API Token' : '输入密码'} value={form.password} onChange={e => onFormInput('password', e.target.value)} /></div>
               </div>
+              {pane === 'technitium' && (
+                <div className="hint">
+                  地址请带上端口（默认 5380），API Token 需要有 zone 与记录的读写权限。
+                  <br />Technitium 没有重写接口：本工具会为每个托管域名建一个「条件转发到本服务器」的 zone 并写入地址记录，
+                  该域名下的其他名字照常解析，不受影响。
+                </div>
+              )}
             </>
           ) : (
             <>
               <div className="row2">
-                <div><label className="field-label">受管规则文件路径（容器内绝对路径）</label><input type="text" placeholder="/etc/dnsmasq.d/cf-dns-select.hosts" value={form.rules_file} onChange={e => onFormInput('rules_file', e.target.value)} /></div>
+                <div><label className="field-label">受管规则文件路径（容器内绝对路径）</label><input type="text" placeholder={RULES_FILE_HINTS[pane]} value={form.rules_file} onChange={e => onFormInput('rules_file', e.target.value)} /></div>
                 <div><label className="field-label">加载命令（可选，规则写入后执行）</label><input type="text" placeholder="如：systemctl restart smartdns" value={form.reload_cmd} onChange={e => onFormInput('reload_cmd', e.target.value)} /></div>
               </div>
-              <div className="hint">请把该路径所在目录挂载进本容器（volumes）。dnsmasq 的 hostsdir 会自动热读入；SmartDNS/MosDNS 建议配置重启命令。</div>
+              <div className="hint">
+                请把该路径所在目录挂载进本容器（volumes）。dnsmasq 的 hostsdir 会自动热读入；SmartDNS/MosDNS 建议配置重启命令。
+                <br />从飞牛应用中心安装时只有 /app/data 会保存到宿主机：规则文件请放在 /app/data/ 下（如 /app/data/rules/smartdns.conf），再让 DNS 服务引用宿主机上对应的文件。
+              </div>
             </>
           )}
           <div className="actions">
@@ -282,13 +316,13 @@ export default function InstancesPage() {
 
         <div className="card">
           <h2>已有实例</h2>
-          <div className="card-sub">测试中最快响应的 Cloudflare 节点 IP 将写入以下实例的 DNS 重写表</div>
+          <div className="card-sub">测速选出的 Cloudflare 节点 IP 将写入以下实例的 DNS 重写表（每个域名写入几个 IP 在「测速」页设置）</div>
           {instances.filter(i => (i.type || 'adguard') === pane).length ? instances.filter(i => (i.type || 'adguard') === pane).map(inst => (
-            <div className="inst-row" key={inst.url}>
+            <div className="inst-row" key={inst.id}>
               <span className="name">{inst.name}</span>
-              <span className="url mono">{inst.url}</span>
+              <span className="url mono" title={inst.rules_file && '规则文件：' + inst.rules_file}>{inst.url || inst.rules_file}</span>
               {inst.ok
-                ? <span className="badge ok">在线 · {inst.rules} 条规则</span>
+                ? <span className="badge ok">在线 · {inst.rules || 0} 条规则</span>
                 : <span className="badge err" title={inst.error || ''}>离线</span>}
               {inst.ok && inst.sync === 'synced' && (
                 <span className="badge ok" title="重写与期望一致">✓ 已是最新</span>
@@ -299,17 +333,17 @@ export default function InstancesPage() {
               {inst.ok && inst.sync === 'unknown' && (
                 <span className="badge" title="尚无测速结果，无法比对">— 未知</span>
               )}
-              <button className="btn-ghost btn-sm" onClick={() => viewRewrites(inst.url)}>查看重写</button>
+              <button className="btn-ghost btn-sm" onClick={() => viewRewrites(inst)}>查看重写</button>
               {inst.sync === 'drift' && (
                 <button
                   className="btn-primary btn-sm"
-                  disabled={!!syncing[inst.url]}
-                  onClick={() => syncInstance(inst.url)}
+                  disabled={!!syncing[inst.id]}
+                  onClick={() => syncInstance(inst)}
                 >
                   ⟳ 同步 ({(inst.drift || []).length})
                 </button>
               )}
-              <button className="btn-danger btn-sm" onClick={() => deleteInstance(inst.url)}>删除</button>
+              <button className="btn-danger btn-sm" onClick={() => deleteInstance(inst)}>删除</button>
             </div>
           )) : (
             <span className="hint">尚未添加任何 {PROVIDER_TYPES.find(t => t.value === pane)?.label} 实例</span>

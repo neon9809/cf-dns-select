@@ -12,8 +12,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -34,16 +32,18 @@ func SetVersion(v string) { version = v }
 
 // Status 是 dashboard 首页展示的运行状态。
 type Status struct {
-	Running        bool                `json:"running"`
-	Progress       *speedtest.Progress `json:"progress,omitempty"` // 测速进行中的实时进度（含正在测试的地址）
-	LastRunTime    string              `json:"last_run_time"`
-	LastError      string              `json:"last_error,omitempty"`
-	BestIP         string              `json:"best_ip,omitempty"`
-	BestDelayMs    float64             `json:"best_delay_ms,omitempty"`
-	BestSpeedMBps  float64             `json:"best_speed_mbps,omitempty"`
-	BestColo       string              `json:"best_colo,omitempty"`
-	Results        []speedtest.Result  `json:"results,omitempty"`
-	WrittenDomains []WrittenDomain     `json:"written_domains,omitempty"`
+	Running     bool                `json:"running"`
+	Progress    *speedtest.Progress `json:"progress,omitempty"` // 测速进行中的实时进度（含正在测试的地址）
+	LastRunTime string              `json:"last_run_time"`
+	LastError   string              `json:"last_error,omitempty"`
+	// 最近一次域名校验的摘要：剔除了多少 IP、哪些域名无法校验
+	ValidationNote string             `json:"validation_note,omitempty"`
+	BestIP         string             `json:"best_ip,omitempty"`
+	BestDelayMs    float64            `json:"best_delay_ms,omitempty"`
+	BestSpeedMBps  float64            `json:"best_speed_mbps,omitempty"`
+	BestColo       string             `json:"best_colo,omitempty"`
+	Results        []speedtest.Result `json:"results,omitempty"`
+	WrittenDomains []WrittenDomain    `json:"written_domains,omitempty"`
 }
 
 // RunRecord 记录一次测速任务的摘要（用于 Status 页的任务历史列表）。
@@ -89,10 +89,14 @@ type Server struct {
 	runners   sync.WaitGroup // P0-2：跟踪在途测速任务，供优雅关闭等待
 	syncState syncJob        // P1-7：实例同步异步任务状态
 
-	// 可达性守护协程状态（单 IP 写入策略下的故障轮换）
-	activeIP      string        // 当前写入实例的生效 IP（可能已从最优轮换到备选）
-	failStreak    int           // 连续触发测速但无可用结果的次数（指数退避依据）
-	backoffUntil  time.Time     // 退避截止时间：在此之前不再重复触发测速
+	// 可达性守护协程状态（多 IP 写入下的故障替换）
+	activeIPs    []string  // 当前写入实例的生效 IP 集合（可能已从最优替换为备选）
+	failStreak   int       // 连续触发测速但无可用结果的次数（指数退避依据）
+	backoffUntil time.Time // 退避截止时间：在此之前不再重复触发测速
+	// 最近一次测速中无法校验的托管域名（对所有候选 IP 的探测都未成功，如域名屏蔽了探测路径）；
+	// 守护协程对这类域名退化为 TCP 可达性探测，避免误判为故障。
+	unverifiable  map[string]bool
+	probeTick     int           // 守护协程轮次：多个托管域名时按轮次轮流探测
 	watchdogStop  chan struct{} // 可达性守护协程停止信号
 	stopChan      chan struct{}
 	ticker        *time.Ticker
@@ -101,6 +105,17 @@ type Server struct {
 
 // maxStatusResults 状态接口保留的测速结果条数上限（防止 test_all 大结果集撑爆内存/带宽）。
 const maxStatusResults = 100
+
+// maxRecordResults 每条任务历史保存的结果条数（供任务详情弹窗展示）。
+const maxRecordResults = 20
+
+// topResults 截取前 maxRecordResults 条结果。
+func topResults(results []speedtest.Result) []speedtest.Result {
+	if len(results) > maxRecordResults {
+		results = results[:maxRecordResults]
+	}
+	return results
+}
 
 // New 创建 dashboard 服务。
 // password 为空时自动生成随机密码（调用方负责打印到日志）；
@@ -234,6 +249,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		err = s.cfg.Save()
 		interval := s.cfg.IntervalMinutes
 		runOnStart := s.cfg.RunOnStart
+		applied := appliedFields(s.cfg, present)
 		s.mu.Unlock()
 		if err != nil { // H-4：Save 错误可见化
 			log.Printf("[错误] 配置保存失败: %v", err)
@@ -246,10 +262,33 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		if runOnStart && !prevRunOnStart {
 			s.triggerRun("manual")
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"message": "配置已保存", "interval_minutes": interval})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"message": "配置已保存", "interval_minutes": interval, "applied": applied,
+		})
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+// appliedFields 回传本次提交的字段在服务端实际生效的值：有些字段保存前会被规范化
+// （如 write_count 收敛到 1~5、ip_version 同步 test_ipv6），界面据此回填，
+// 避免输入框里显示的数值与实际生效的不一致。调用方需持锁。
+func appliedFields(cfg *config.Config, present map[string]bool) map[string]any {
+	data, err := json.Marshal(cfg.Sanitized())
+	if err != nil {
+		return nil
+	}
+	var eff map[string]json.RawMessage
+	if err := json.Unmarshal(data, &eff); err != nil {
+		return nil
+	}
+	out := make(map[string]any, len(present))
+	for k := range present {
+		if v, ok := eff[k]; ok {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 // handleRun 手动触发一次测速 + 写入。
@@ -383,26 +422,20 @@ func (s *Server) handleDomainWildcard(w http.ResponseWriter, r *http.Request) {
 	// 元数据不存在时自动创建（如 fresh start 时内置的默认域名尚无元数据）
 	s.cfg.SetDomainWildcard(domain, in.Wildcard)
 	saveErr := s.cfg.Save()
-	active := s.activeIP
-	results := append([]speedtest.Result(nil), s.status.Results...)
 	insts := append([]config.AdguardInstance(nil), s.cfg.AdguardInstances...)
 	domains := s.expandDomains(s.cfg.CustomDomains, s.cfg.DomainMetas)
-	lastIP := s.cfg.LastResultIP
 	s.mu.Unlock()
 	reportSaveError(w, saveErr)
 
 	// 立即用新形式重写全部实例（旧形式会被 SyncRewrites 的清理逻辑移除）。
 	// P2-1：后台执行，避免单个不可达实例（15s×3 重试）阻塞本次请求。
-	ip := active
-	if ip == "" && len(results) > 0 {
-		ip = results[0].IP
-	}
-	if ip == "" {
-		ip = lastIP // 重启后无内存结果时回退持久化的最近结果
-	}
+	ips := s.ipsToWrite()
 	go func() {
+		if len(ips) == 0 {
+			return // 尚无任何测速结果，等下一次测速写入
+		}
 		for _, inst := range insts {
-			want := wantForInstance(domains, ip, inst)
+			want := wantForInstance(domains, ips, inst)
 			if len(want) == 0 {
 				continue
 			}
@@ -431,6 +464,18 @@ func (s *Server) handleDomainTest(w http.ResponseWriter, r *http.Request) {
 	}
 	domain := normalizeDomain(in.Domain)
 	result := testCloudflareDomain(domain)
+	// 直连没有拿到 Cloudflare 特征时，绕开 DNS 直接向一个已知的 Cloudflare 节点询问：
+	// 域名解析被污染、或本机到该域名的线路不通时直连必然失败，而重写恰恰是给这种场景用的。
+	if isCF, _ := result["is_cloudflare"].(bool); !isCF {
+		if edge := s.knownEdgeIP(); edge != "" {
+			if res := probeFn(s.probePort(), edge, domain, probeTimeout); res.state == serveOK {
+				result["is_cloudflare"] = true
+				result["via"] = "edge"
+				result["edge_ip"] = edge
+				delete(result, "error")
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -454,7 +499,7 @@ func testCloudflareDomain(domain string) map[string]any {
 		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", domain+":443", &tls.Config{ServerName: domain})
 		if err != nil {
 			tlsRes["tls_ok"] = false
-			tlsRes["tls_error"] = err.Error()
+			tlsRes["tls_error"] = conciseErr(err)
 			return
 		}
 		state := conn.ConnectionState()
@@ -486,14 +531,14 @@ func testCloudflareDomain(domain string) map[string]any {
 		req, err := http.NewRequest(http.MethodHead, "https://"+domain, nil)
 		if err != nil {
 			httpRes["is_cloudflare"] = false
-			httpRes["error"] = err.Error()
+			httpRes["error"] = conciseErr(err)
 			return
 		}
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_12_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/98.0.4758.80 Safari/537.36")
 		resp, err := client.Do(req)
 		if err != nil {
 			httpRes["is_cloudflare"] = false
-			httpRes["error"] = err.Error()
+			httpRes["error"] = conciseErr(err)
 			return
 		}
 		defer resp.Body.Close()
@@ -578,9 +623,11 @@ func (s *Server) handleDomains(w http.ResponseWriter, r *http.Request) {
 				}
 				if len(out) != len(inst.ManualRewrites) {
 					inst.ManualRewrites = out
-					affected = append(affected, s.cfg.AdguardInstances[i])
 				}
 			}
+			// 新域名立即写入全部实例（已有测速结果时），不必等到下一次测速；
+			// 上面清理过自定义重写的实例也在其中
+			affected = append([]config.AdguardInstance(nil), s.cfg.AdguardInstances...)
 		}
 		saveErr := s.cfg.Save()
 		domains := append([]string(nil), s.cfg.CustomDomains...)
@@ -627,13 +674,17 @@ func (s *Server) handleDomains(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// InstanceStatus 描述一个 AdGuard 实例的连接状态。
+// InstanceStatus 描述一个 DNS 实例的连接状态。
 type InstanceStatus struct {
-	Name  string `json:"name"`
-	URL   string `json:"url"`
-	OK    bool   `json:"ok"`
-	Error string `json:"error,omitempty"`
-	Rules int    `json:"rules,omitempty"` // 当前重写规则数量
+	ID   string `json:"id"`
+	Type string `json:"type"` // adguard / technitium / dnsmasq / smartdns / mosdns
+	Name string `json:"name"`
+	URL  string `json:"url"`
+	// RulesFile 仅文件型实例有值：受管规则文件路径（这类实例没有地址可填）。
+	RulesFile string `json:"rules_file,omitempty"`
+	OK        bool   `json:"ok"`
+	Error     string `json:"error,omitempty"`
+	Rules     int    `json:"rules,omitempty"` // 当前重写规则数量
 	// 一致性状态：synced=与期望一致；drift=有差异；unknown=无法判断（无测速结果等）
 	Sync  string   `json:"sync,omitempty"`
 	Drift []string `json:"drift,omitempty"` // 差异明细（人类可读）
@@ -652,30 +703,37 @@ func (s *Server) handleInstances(w http.ResponseWriter, r *http.Request) {
 		}
 		in.Name = strings.TrimSpace(in.Name)
 		in.URL = normalizeInstanceURL(in.URL)
-		if in.URL == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少 url 字段"})
+		in.RulesFile = strings.TrimSpace(in.RulesFile)
+		// 按类型校验：API 型必须有地址；文件型没有地址可填，必须有规则文件路径
+		if msg := in.Validate(); msg != "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
 			return
 		}
+		if in.ID == "" {
+			in.ID = config.NewInstanceID()
+		}
+
+		// 第一遍查重（锁内）
+		s.mu.Lock()
 		if in.Name == "" {
 			in.Name = fmt.Sprintf("实例-%d", len(s.cfg.AdguardInstances)+1)
 		}
-
-		// 第一遍查重（锁内快照 + 校验）
-		s.mu.Lock()
-		for _, inst := range s.cfg.AdguardInstances {
-			if inst.URL == in.URL {
-				s.mu.Unlock()
-				writeJSON(w, http.StatusConflict, map[string]string{"error": "该 URL 的实例已存在"})
-				return
-			}
-		}
+		dup := s.duplicateInstanceLocked(in)
 		s.mu.Unlock()
+		if dup != "" {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": dup})
+			return
+		}
 
-		// 接管协商：本工具会接管整张重写表，实例上已有规则时需用户确认处置方式。
+		// 接管协商：添加实例会影响实例上已有的内容，需用户确认处置方式。
 		// P1-3：网络探测在锁外执行，避免不可达实例（3 次重试 × 15s 超时）
 		// 使全局互斥锁冻结整个 Dashboard。
 		client := s.providerFor(in)
-		list, listErr := client.ListRewrites()
+		// Technitium 上要替换的正是托管名字自己的记录，没有「导入为自定义重写」的余地：只能覆盖
+		if in.EffectiveType() == config.ProviderTechnitium && in.Adopt == "import" {
+			in.Adopt = "discard"
+		}
+		needAdopt, list, listErr := s.needsAdoption(in, client)
 
 		switch in.Adopt {
 		case "import":
@@ -700,25 +758,29 @@ func (s *Server) handleInstances(w http.ResponseWriter, r *http.Request) {
 			}
 			in.ManualRewrites = imported
 		case "":
-			// 未确认：实例上已有规则时返回 409，让前端弹窗选择「保留/抛弃/取消」
-			if listErr == nil && len(list) > 0 {
+			// 未确认：实例上已有内容时返回 409，让前端弹窗选择「保留/抛弃/取消」
+			if listErr == nil && needAdopt {
 				writeJSON(w, http.StatusConflict, map[string]any{
-					"error":    fmt.Sprintf("该实例上已有 %d 条重写规则，本工具添加后将接管整张重写表，请确认处置方式", len(list)),
-					"rewrites": list,
+					"error":      adoptionMessage(in, list),
+					"rewrites":   list,
+					"importable": in.EffectiveType() != config.ProviderTechnitium,
 				})
 				return
 			}
-			// listErr != nil：拉不到列表时不阻塞添加，后续写入阶段会报错可见
+			// listErr != nil：探测不到时不阻塞添加，后续写入阶段会报错可见
 		}
+		if (in.IsFileBased() || in.EffectiveType() == config.ProviderTechnitium) &&
+			(in.Adopt == "import" || in.Adopt == "discard") {
+			in.Adopted = true // 用户已确认接管这个规则文件 / 替换同名地址记录
+		}
+		in.Adopt = "" // 确认方式只用于本次添加，不落库
 
-		// 第二遍查重（锁内），覆盖探测期间并发添加同 URL 的窗口
+		// 第二遍查重（锁内），覆盖探测期间并发添加同一实例的窗口
 		s.mu.Lock()
-		for _, inst := range s.cfg.AdguardInstances {
-			if inst.URL == in.URL {
-				s.mu.Unlock()
-				writeJSON(w, http.StatusConflict, map[string]string{"error": "该 URL 的实例已存在"})
-				return
-			}
+		if dup := s.duplicateInstanceLocked(in); dup != "" {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusConflict, map[string]string{"error": dup})
+			return
 		}
 		s.cfg.AdguardInstances = append(s.cfg.AdguardInstances, in)
 		saveErr := s.cfg.Save()
@@ -731,24 +793,26 @@ func (s *Server) handleInstances(w http.ResponseWriter, r *http.Request) {
 
 		s.writeInstanceList(w)
 	case http.MethodDelete:
-		url := strings.TrimPrefix(r.URL.Path, "/api/instances")
-		if url == "" {
+		// 路径参数优先：/api/instances/{id}；请求体支持 {id}，并兼容旧界面的 {url}
+		id := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/instances"), "/")
+		url := ""
+		if id == "" {
 			var in struct {
+				ID  string `json:"id"`
 				URL string `json:"url"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&in); err == nil {
-				url = in.URL
+				id, url = strings.TrimSpace(in.ID), strings.TrimRight(strings.TrimSpace(in.URL), "/")
 			}
 		}
-		url = strings.TrimRight(strings.TrimSpace(url), "/")
 		s.mu.Lock()
-		out := s.cfg.AdguardInstances[:0]
-		for _, inst := range s.cfg.AdguardInstances {
-			if inst.URL != url {
-				out = append(out, inst)
-			}
+		idx := s.indexInstanceLocked(id, url)
+		if idx < 0 {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到指定实例"})
+			return
 		}
-		s.cfg.AdguardInstances = out
+		s.cfg.AdguardInstances = append(s.cfg.AdguardInstances[:idx], s.cfg.AdguardInstances[idx+1:]...)
 		saveErr := s.cfg.Save()
 		s.mu.Unlock()
 		reportSaveError(w, saveErr)
@@ -788,15 +852,23 @@ func (s *Server) managedDomainSet() map[string]bool {
 	return set
 }
 
-// buildWant 构造期望重写集合：每个展开后的域名形式写入指定 IP。
+// buildWant 构造期望重写集合：每个展开后的域名形式写入给定的一组 IP
+// （多个 IP 由 DNS 轮询返回，单个 IP 失效不影响访问）。
 // 包含子域（*.domain）的域名同时写裸域名与通配两条记录；未包含子域的
 // 域名把 *. 形式置为空集，SyncRewrites 的接管语义会清除其残留记录。
-func buildWant(domains []string, ip string) map[string]map[string]bool {
+func buildWant(domains, ips []string) map[string]map[string]bool {
 	want := make(map[string]map[string]bool, len(domains)*2)
+	set := func() map[string]bool {
+		s := make(map[string]bool, len(ips))
+		for _, ip := range ips {
+			s[ip] = true
+		}
+		return s
+	}
 	for _, d := range domains {
-		want[d] = map[string]bool{ip: true}
+		want[d] = set()
 		if strings.HasPrefix(d, "*.") {
-			want[strings.TrimPrefix(d, "*.")] = map[string]bool{ip: true}
+			want[strings.TrimPrefix(d, "*.")] = set()
 		} else {
 			want["*."+d] = map[string]bool{}
 		}
@@ -805,10 +877,10 @@ func buildWant(domains []string, ip string) map[string]map[string]bool {
 }
 
 // wantForInstance 构造指定实例的期望重写集合：最优 IP 重写（含另一形式清理）+ 该实例独有的手动重写规则。
-func wantForInstance(domains []string, ip string, inst config.AdguardInstance) map[string]map[string]bool {
+func wantForInstance(domains, ips []string, inst config.AdguardInstance) map[string]map[string]bool {
 	var want map[string]map[string]bool
-	if ip != "" && len(domains) > 0 {
-		want = buildWant(domains, ip)
+	if len(ips) > 0 && len(domains) > 0 {
+		want = buildWant(domains, ips)
 	} else {
 		want = map[string]map[string]bool{}
 	}
@@ -828,28 +900,23 @@ func wantForInstance(domains []string, ip string, inst config.AdguardInstance) m
 // 目标域名；无历史结果时静默跳过（等下轮测速）。
 func (s *Server) writeCurrentBestToInstance(inst config.AdguardInstance) {
 	s.mu.Lock()
-	active := s.activeIP
-	results := append([]speedtest.Result(nil), s.status.Results...)
 	domains := s.expandDomains(s.cfg.CustomDomains, s.cfg.DomainMetas)
-	lastIP := s.cfg.LastResultIP
 	s.mu.Unlock()
 
-	ip := active
-	if ip == "" && len(results) > 0 {
-		ip = results[0].IP // 尚未由守护协程接管时退化为测速最优
-	}
-	if ip == "" {
-		ip = lastIP // 重启后无内存结果时回退持久化的最近结果
-	}
+	ips := s.ipsToWrite()
 	// 接管语义：无论 want 是否为空都执行整表重发（空表 = 清空实例现有规则）
 	client := s.providerFor(inst)
-	_, err := client.ReplaceRewrites(wantForInstance(domains, ip, inst))
+	_, err := client.ReplaceRewrites(wantForInstance(domains, ips, inst))
 	if err != nil {
 		log.Printf("[错误] [%s] 初始化写入失败: %v", inst.Name, err)
 		return
 	}
+	written := strings.Join(ips, ", ")
+	if written == "" {
+		written = "（尚无测速结果）"
+	}
 	fmt.Printf("[%s] 新实例 %s 初始化写入完成：%s → %d 个域名\n",
-		time.Now().Format("2006-01-02 15:04:05"), inst.Name, ip, len(domains))
+		time.Now().Format("2006-01-02 15:04:05"), inst.Name, written, len(domains))
 }
 
 // providerFor 构造指定实例的 DNS Provider；未知类型回退 AdGuard（兼容旧配置）。
@@ -870,24 +937,14 @@ func (s *Server) instances() []config.AdguardInstance {
 }
 
 // expectedRewritesFor 计算指定实例期望的完整重写集合：
-// 每个目标域名 → 当前生效的最优 IP（单条）+ 该实例独有的手动规则。
+// 每个目标域名 → 当前应写入的 IP 集合 + 该实例独有的手动规则。
 // 第二个返回值 false 表示该实例没有任何可写内容。
 func (s *Server) expectedRewritesFor(inst config.AdguardInstance) (map[string]map[string]bool, bool) {
 	s.mu.Lock()
-	active := s.activeIP
-	results := append([]speedtest.Result(nil), s.status.Results...)
 	domains := s.expandDomains(s.cfg.CustomDomains, s.cfg.DomainMetas)
-	lastIP := s.cfg.LastResultIP
 	s.mu.Unlock()
 
-	ip := active
-	if ip == "" && len(results) > 0 {
-		ip = results[0].IP // 尚未由守护协程接管时退化为测速最优
-	}
-	if ip == "" {
-		ip = lastIP // 重启后无内存结果时回退持久化的最近结果
-	}
-	want := wantForInstance(domains, ip, inst)
+	want := wantForInstance(domains, s.ipsToWrite(), inst)
 	if len(want) == 0 {
 		return nil, false
 	}
@@ -934,9 +991,9 @@ func (s *Server) writeInstanceList(w http.ResponseWriter) {
 		wg.Add(1)
 		go func(i config.AdguardInstance) {
 			defer wg.Done()
-			st := InstanceStatus{Name: i.Name, URL: i.URL}
+			st := InstanceStatus{ID: i.ID, Type: i.EffectiveType(), Name: i.Name, URL: i.URL, RulesFile: i.RulesFile}
 			c := s.providerFor(i)
-			list, err := c.ListRewrites()
+			list, err := s.listRewrites(i, c)
 			if err != nil {
 				st.Error = err.Error()
 			} else {
@@ -996,12 +1053,12 @@ func (s *Server) handleInstanceSync(w http.ResponseWriter, r *http.Request) {
 			"done_at": job.doneAt,
 		})
 	case http.MethodPost:
-		wantURL := strings.TrimRight(strings.TrimSpace(r.URL.Query().Get("url")), "/")
+		ref := s.instanceRef(r)
 
 		insts := s.instances()
 		targets := make([]config.AdguardInstance, 0, len(insts))
 		for _, inst := range insts {
-			if wantURL == "" || inst.URL == wantURL {
+			if ref.isZero() || ref.matches(inst) {
 				targets = append(targets, inst)
 			}
 		}
@@ -1109,21 +1166,13 @@ func (s *Server) handleTestInstance(w http.ResponseWriter, r *http.Request) {
 
 // handleRewrites 列出某个 AdGuard Home 实例当前的重写规则（?url= 指定，缺省第一个）。
 func (s *Server) handleRewrites(w http.ResponseWriter, r *http.Request) {
-	wantURL := strings.TrimRight(strings.TrimSpace(r.URL.Query().Get("url")), "/")
-	insts := s.instances()
-	var chosen *config.AdguardInstance
-	for i := range insts {
-		if wantURL == "" || insts[i].URL == wantURL {
-			chosen = &insts[i]
-			break
-		}
-	}
+	chosen := s.findInstance(s.instanceRef(r))
 	if chosen == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到指定实例"})
 		return
 	}
 	c := s.providerFor(*chosen)
-	list, err := c.ListRewrites()
+	list, err := s.listRewrites(*chosen, c)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
@@ -1131,11 +1180,11 @@ func (s *Server) handleRewrites(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"rewrites": list})
 }
 
-// findInstance 按 URL 定位实例（?url= 缺省第一个）。返回 nil 表示未找到。
-func (s *Server) findInstance(url string) *config.AdguardInstance {
+// findInstance 按 ref 定位实例；未带任何定位参数时取第一个实例（兼容旧行为）。返回 nil 表示未找到。
+func (s *Server) findInstance(ref instanceRef) *config.AdguardInstance {
 	insts := s.instances()
 	for i := range insts {
-		if url == "" || insts[i].URL == url {
+		if ref.isZero() || ref.matches(insts[i]) {
 			return &insts[i]
 		}
 	}
@@ -1147,8 +1196,7 @@ func (s *Server) findInstance(url string) *config.AdguardInstance {
 //   - POST {domain, answer} 添加（自动去重，保存后后台同步该实例）；
 //   - DELETE /api/manual-rewrites/{domain}?answer=xxx 删除（保存后后台同步该实例）。
 func (s *Server) handleManualRewrites(w http.ResponseWriter, r *http.Request) {
-	wantURL := strings.TrimRight(strings.TrimSpace(r.URL.Query().Get("url")), "/")
-	inst := s.findInstance(wantURL)
+	inst := s.findInstance(s.instanceRef(r))
 	if inst == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到指定实例"})
 		return
@@ -1184,7 +1232,7 @@ func (s *Server) handleManualRewrites(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		dup := false
 		for _, m := range s.cfg.AdguardInstances {
-			if m.URL != inst.URL {
+			if !sameInstance(m, *inst) {
 				continue
 			}
 			for _, e := range m.ManualRewrites {
@@ -1196,15 +1244,12 @@ func (s *Server) handleManualRewrites(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		if !dup {
-			for i := range s.cfg.AdguardInstances {
-				if s.cfg.AdguardInstances[i].URL == inst.URL {
-					s.cfg.AdguardInstances[i].ManualRewrites = append(s.cfg.AdguardInstances[i].ManualRewrites, in)
-					break
-				}
+			if idx := s.indexInstanceLocked(inst.ID, inst.URL); idx >= 0 {
+				s.cfg.AdguardInstances[idx].ManualRewrites = append(s.cfg.AdguardInstances[idx].ManualRewrites, in)
 			}
 		}
 		saveErr := s.cfg.Save()
-		snap := s.findInstanceLocked(inst.URL)
+		snap := s.findInstanceLocked(inst.ID, inst.URL)
 		s.mu.Unlock()
 		if saveErr != nil {
 			log.Printf("[错误] 配置保存失败: %v", saveErr)
@@ -1215,7 +1260,7 @@ func (s *Server) handleManualRewrites(w http.ResponseWriter, r *http.Request) {
 		if snap != nil {
 			s.syncInstanceBackground(*snap)
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"rewrites": s.manualRewritesOf(inst.URL)})
+		writeJSON(w, http.StatusOK, map[string]any{"rewrites": s.manualRewritesOf(inst.ID, inst.URL)})
 	case http.MethodDelete:
 		domain := normalizeDomain(strings.TrimPrefix(r.URL.Path, "/api/manual-rewrites/"))
 		answer := strings.TrimSpace(r.URL.Query().Get("answer"))
@@ -1226,7 +1271,7 @@ func (s *Server) handleManualRewrites(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		removed := false
 		for i := range s.cfg.AdguardInstances {
-			if s.cfg.AdguardInstances[i].URL != inst.URL {
+			if !sameInstance(s.cfg.AdguardInstances[i], *inst) {
 				continue
 			}
 			out := s.cfg.AdguardInstances[i].ManualRewrites[:0]
@@ -1241,7 +1286,7 @@ func (s *Server) handleManualRewrites(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		saveErr := s.cfg.Save()
-		snap := s.findInstanceLocked(inst.URL)
+		snap := s.findInstanceLocked(inst.ID, inst.URL)
 		s.mu.Unlock()
 		if saveErr != nil {
 			log.Printf("[错误] 配置保存失败: %v", saveErr)
@@ -1251,27 +1296,25 @@ func (s *Server) handleManualRewrites(w http.ResponseWriter, r *http.Request) {
 		if removed && snap != nil {
 			s.syncInstanceBackground(*snap)
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"rewrites": s.manualRewritesOf(inst.URL)})
+		writeJSON(w, http.StatusOK, map[string]any{"rewrites": s.manualRewritesOf(inst.ID, inst.URL)})
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
 }
 
-// findInstanceLocked 在持锁状态下按 URL 查找实例（需调用方持有 s.mu）。
-func (s *Server) findInstanceLocked(url string) *config.AdguardInstance {
-	for i := range s.cfg.AdguardInstances {
-		if s.cfg.AdguardInstances[i].URL == url {
-			return &s.cfg.AdguardInstances[i]
-		}
+// findInstanceLocked 在持锁状态下按 id（或旧式 url）查找实例（需调用方持有 s.mu）。
+func (s *Server) findInstanceLocked(id, url string) *config.AdguardInstance {
+	if idx := s.indexInstanceLocked(id, url); idx >= 0 {
+		return &s.cfg.AdguardInstances[idx]
 	}
 	return nil
 }
 
 // manualRewritesOf 返回指定实例当前的手动重写表快照（保证非 nil）。
-func (s *Server) manualRewritesOf(url string) []config.ManualRewrite {
+func (s *Server) manualRewritesOf(id, url string) []config.ManualRewrite {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if inst := s.findInstanceLocked(url); inst != nil && inst.ManualRewrites != nil {
+	if inst := s.findInstanceLocked(id, url); inst != nil && inst.ManualRewrites != nil {
 		return append([]config.ManualRewrite(nil), inst.ManualRewrites...)
 	}
 	return []config.ManualRewrite{}
@@ -1281,21 +1324,11 @@ func (s *Server) manualRewritesOf(url string) []config.ManualRewrite {
 func (s *Server) syncInstanceBackground(inst config.AdguardInstance) {
 	go func() {
 		s.mu.Lock()
-		active := s.activeIP
-		results := append([]speedtest.Result(nil), s.status.Results...)
 		domains := s.expandDomains(s.cfg.CustomDomains, s.cfg.DomainMetas)
-		lastIP := s.cfg.LastResultIP
 		s.mu.Unlock()
-		ip := active
-		if ip == "" && len(results) > 0 {
-			ip = results[0].IP
-		}
-		if ip == "" {
-			ip = lastIP // 重启后无内存结果时回退持久化的最近结果
-		}
 		client := s.providerFor(inst)
-		if _, err := client.ReplaceRewrites(wantForInstance(domains, ip, inst)); err != nil {
-			log.Printf("[错误] [%s] 手动规则同步失败: %v", inst.Name, err)
+		if _, err := client.ReplaceRewrites(wantForInstance(domains, s.ipsToWrite(), inst)); err != nil {
+			log.Printf("[错误] [%s] 重写表同步失败: %v", inst.Name, err)
 		} else {
 			fmt.Printf("[%s] [%s] 重写表已同步（含手动规则）\n", time.Now().Format("2006-01-02 15:04:05"), inst.Name)
 		}
@@ -1321,20 +1354,7 @@ func (s *Server) runOnce(trigger string) {
 		s.mu.Unlock()
 	}
 
-	results, err := speedtest.Run(speedtest.Options{
-		IPFile:          cfg.IPFile,
-		Port:            cfg.Port,
-		Httping:         cfg.Httping,
-		CFColo:          cfg.CFColo,
-		MaxDelayMs:      cfg.MaxDelay,
-		MinSpeedMBps:    cfg.MinSpeed,
-		TestCount:       cfg.TestCount,
-		PingTimes:       cfg.PingTimes,
-		Routines:        cfg.Routines,
-		TestAll:         cfg.TestAll,
-		DisableDownload: cfg.DisableDownload,
-		URL:             cfg.TestURL,
-	}, onProgress)
+	results, err := runSpeedTests(&cfg, onProgress)
 
 	now := time.Now().Format("2006-01-02 15:04:05")
 	st := Status{
@@ -1370,54 +1390,23 @@ func (s *Server) runOnce(trigger string) {
 		fmt.Printf("[%s] 测速失败: %v\n", now, err)
 		return
 	}
-	// IPv6 测速启用时（TestIPv6），在 IPv4 测速完成后追加一轮 IPv6 测速并合并结果
-	allResults := results
-	if cfg.TestIPv6 {
-		// P2-10：ipv6.txt 跟随 cfg.IPFile 所在目录，非 Docker 部署时不再依赖 CWD
-		v6File := "ipv6.txt"
-		if dir := filepath.Dir(cfg.IPFile); dir != "." && dir != "" {
-			v6File = filepath.Join(dir, "ipv6.txt")
-		}
-		onProgress(speedtest.Progress{Phase: "ping", PhaseLabel: "IPv6 测速中", Current: 0, Total: 0})
-		v6Results, err6 := speedtest.Run(speedtest.Options{
-			IPFile:       v6File,
-			Port:         cfg.Port,
-			Httping:      cfg.Httping,
-			CFColo:       cfg.CFColo,
-			MaxDelayMs:   cfg.MaxDelay,
-			MinSpeedMBps: cfg.MinSpeed,
-			TestCount:    cfg.TestCount,
-			PingTimes:    cfg.PingTimes,
-			Routines:     cfg.Routines,
-			TestAll:      false, // IPv6 段太大，固定随机采样
-			URL:          cfg.TestURL,
-			// 与 IPv4 一致：启用下载测速时 IPv6 同样测下载
-			DisableDownload: cfg.DisableDownload,
-		}, onProgress)
-		if err6 != nil {
-			fmt.Printf("[%s] IPv6 测速跳过: %v\n", now, err6)
-		} else {
-			allResults = append(allResults, v6Results...)
-			sort.SliceStable(allResults, func(i, j int) bool {
-				// 启用下载测速时按速度排名（与 IPv4 轮一致），速度相同再比丢包/延迟
-				if !cfg.DisableDownload {
-					if allResults[i].SpeedMBps != allResults[j].SpeedMBps {
-						return allResults[i].SpeedMBps > allResults[j].SpeedMBps
-					}
-				}
-				if allResults[i].LossRate != allResults[j].LossRate {
-					return allResults[i].LossRate < allResults[j].LossRate
-				}
-				return allResults[i].DelayMs < allResults[j].DelayMs
-			})
-		}
-	}
+	// 域名校验：剔除测速很快、却不能为托管域名提供服务的 IP（如 Cloudflare 1034 Edge IP Restricted），
+	// 通过校验的排在前面。未通过的 IP 保留在结果里供界面展示原因，但不参与写入。
+	allResults, unverifiable := s.validateServed(results, cfg.CustomDomains, onProgress)
 
 	st.Results = allResults
+	st.ValidationNote = validationNote(allResults, unverifiable)
 	best, ok := speedtest.Best(allResults)
-	if !ok {
-		st.LastError = "没有可用结果"
-		record.Error = "没有可用结果"
+	ips := usableIPs(allResults, cfg.EffectiveWriteCount())
+	if !ok || len(ips) == 0 {
+		if ok {
+			// 测速有结果，但都过不了域名校验：不改写实例，继续用上一次写入的 IP
+			st.LastError = "本轮候选 IP 都不能为托管域名提供服务，未改写各实例（沿用上一次写入的 IP）"
+		} else {
+			st.LastError = "没有可用结果"
+		}
+		record.Error = st.LastError
+		record.Results = topResults(allResults) // 任务详情里能看到每个 IP 被剔除的原因
 		finish()
 		return
 	}
@@ -1435,26 +1424,25 @@ func (s *Server) runOnce(trigger string) {
 	// 组装要写入重写的域名列表（按「包含子域」元数据展开为实际写入形式）
 	domains := s.expandDomains(cfg.CustomDomains, cfg.DomainMetas)
 
-	// 写入策略：每个域名只写最快的 1 个 IP。
-	// AdGuard Home 的 rewrite 规则不支持同域名多条记录，多 IP 写入无意义；
-	// 备援由可达性守护协程负责（当前 IP 不可达时轮换到上次测速的 #2/#3...）。
-	bestIP := best.IP
+	// 写入策略：每个域名写入排名前 N 的可用 IP（N = write_count，默认 1）。
+	// 多个 IP 由 DNS 轮询返回，单个 IP 失效不影响访问；N 为 1 时备援由可达性守护协程负责
+	// （当前 IP 不可用时替换为上次测速的 #2/#3...）。
 
-	// 写入全部 AdGuard Home 实例（互为备份）。
+	// 写入全部 DNS 实例（互为备份）。
 	// 每个实例的期望集合 = 最优 IP 重写 + 该实例独有手动规则，整表下发。
-	fmt.Printf("[%s] 最快 IP: %s，开始写入 %d 个 AdGuard Home 实例 × %d 个域名...\n",
-		now, bestIP, len(cfg.AdguardInstances), len(domains))
+	fmt.Printf("[%s] 最快 IP: %s，开始写入 %d 个 DNS 实例 × %d 个域名（每域名 %d 个 IP）...\n",
+		now, best.IP, len(cfg.AdguardInstances), len(domains), len(ips))
 
 	// 写入阶段进度上报（按实例推进）
 	writeTotal := len(cfg.AdguardInstances)
 	writeDone := 0
-	onProgress(speedtest.Progress{Phase: "writing", PhaseLabel: "写入 AdGuard 重写规则", Current: 0, Total: writeTotal})
+	onProgress(speedtest.Progress{Phase: "writing", PhaseLabel: "写入 DNS 重写规则", Current: 0, Total: writeTotal})
 
 	for _, inst := range cfg.AdguardInstances {
-		onProgress(speedtest.Progress{Phase: "writing", PhaseLabel: "写入 AdGuard 重写规则",
+		onProgress(speedtest.Progress{Phase: "writing", PhaseLabel: "写入 DNS 重写规则",
 			Current: writeDone, Total: writeTotal, Detail: fmt.Sprintf("实例 %s", inst.Name)})
 		client := s.providerFor(inst)
-		stats, err := client.ReplaceRewrites(wantForInstance(domains, bestIP, inst))
+		stats, err := client.ReplaceRewrites(wantForInstance(domains, ips, inst))
 		if err != nil {
 			fmt.Printf("[%s] [%s] 写入重写失败: %v\n", now, inst.Name, err)
 			st.WrittenDomains = append(st.WrittenDomains, WrittenDomain{
@@ -1469,13 +1457,14 @@ func (s *Server) runOnce(trigger string) {
 				st.WrittenDomains = append(st.WrittenDomains, WrittenDomain{
 					Instance: inst.Name,
 					Domain:   d,
+					Answer:   strings.Join(ips, ", "),
 					Time:     now,
 				})
 			}
 		}
 		writeDone++
 	}
-	onProgress(speedtest.Progress{Phase: "writing", PhaseLabel: "写入 AdGuard 重写规则", Current: writeTotal, Total: writeTotal})
+	onProgress(speedtest.Progress{Phase: "writing", PhaseLabel: "写入 DNS 重写规则", Current: writeTotal, Total: writeTotal})
 
 	record.OK = true
 	record.BestIP = best.IP
@@ -1484,19 +1473,17 @@ func (s *Server) runOnce(trigger string) {
 	record.Colo = best.Colo
 	record.Written = len(st.WrittenDomains)
 	// 保存该次任务的 Top 20 结果，供任务详情弹窗展示
-	if len(st.Results) > 20 {
-		record.Results = st.Results[:20]
-	} else {
-		record.Results = st.Results
-	}
+	record.Results = topResults(st.Results)
 
 	// 持久化最近结果；守护协程接管新最优 IP，重置退避状态。
 	// 注意：finish() 内部会加 s.mu，此处不能在持锁状态下调用（互斥锁不可重入），
 	// 否则自死锁导致全部 API 卡死。改为先更新共享状态、解锁后再 finish()。
 	s.mu.Lock()
-	s.cfg.LastResultIP = best.IP
+	s.cfg.LastResultIP = ips[0]
+	s.cfg.LastResultIPs = append([]string(nil), ips...)
 	s.cfg.LastResultTime = now
-	s.activeIP = best.IP
+	s.activeIPs = append([]string(nil), ips...)
+	s.unverifiable = unverifiable
 	s.failStreak = 0
 	s.backoffUntil = time.Time{}
 	saveErr := s.cfg.Save()
@@ -1551,7 +1538,8 @@ func (s *Server) probeAlive(ip string) bool {
 	return true
 }
 
-// candidateIPs 返回上次测速结果中的候选 IP 序列（按排名，最多取前 5 个）。
+// candidateIPs 返回上次测速结果中可作为备选的 IP 序列（按排名，最多取前 5 个）。
+// 域名校验不通过的 IP 不能作为备选。
 func (s *Server) candidateIPs() []string {
 	s.mu.Lock()
 	results := append([]speedtest.Result(nil), s.status.Results...)
@@ -1561,13 +1549,16 @@ func (s *Server) candidateIPs() []string {
 		if len(ips) >= 5 {
 			break
 		}
+		if r.Served != nil && !*r.Served {
+			continue
+		}
 		ips = append(ips, r.IP)
 	}
 	return ips
 }
 
-// writeIPToInstances 把指定 IP 写入全部实例的全部管理域名（守护协程轮换用）。
-func (s *Server) writeIPToInstances(ip string) bool {
+// writeIPToInstances 把指定的 IP 集合写入全部实例的全部管理域名（守护协程替换故障 IP 用）。
+func (s *Server) writeIPToInstances(ips []string) bool {
 	domains := s.managedDomains()
 	if len(domains) == 0 {
 		return true // 无域名可写，视为成功
@@ -1575,8 +1566,8 @@ func (s *Server) writeIPToInstances(ip string) bool {
 	okAll := true
 	for _, inst := range s.instances() {
 		client := s.providerFor(inst)
-		if _, err := client.ReplaceRewrites(wantForInstance(domains, ip, inst)); err != nil {
-			log.Printf("[错误] [守护] [%s] 轮换写入 %s 失败: %v", inst.Name, ip, err)
+		if _, err := client.ReplaceRewrites(wantForInstance(domains, ips, inst)); err != nil {
+			log.Printf("[错误] [守护] [%s] 写入 %s 失败: %v", inst.Name, strings.Join(ips, ", "), err)
 			okAll = false
 		}
 	}
@@ -1591,8 +1582,11 @@ func (s *Server) managedDomains() []string {
 }
 
 // removeDomainFromInstances 后台删除某域名（含 *. 通配形式）在全部实例上的重写记录。
-// 域名从配置移除后不再参与整表收敛，必须在此显式清除，避免残留：
-// 以「仅含该域名空集」的期望集合整表重发，各 provider 按自身语义清除对应记录。
+// 域名从配置移除后不再出现在完整期望集合里，只增删期望内名字的 provider（Technitium）
+// 不会碰它，必须在此显式置空清除，避免残留。
+//
+// 发给实例的是「当前完整期望集合 + 该域名两种形式的空集」，不能只发该域名：
+// 文件型实例按整份期望重写规则文件，只发该域名会把其余域名与自定义重写一并清空。
 func (s *Server) removeDomainFromInstances(domain string) {
 	insts := s.instances()
 	if len(insts) == 0 {
@@ -1601,10 +1595,9 @@ func (s *Server) removeDomainFromInstances(domain string) {
 	go func() {
 		for _, inst := range insts {
 			client := s.providerFor(inst)
-			want := map[string]map[string]bool{
-				domain:        {},
-				"*." + domain: {},
-			}
+			want := wantForInstance(s.managedDomains(), s.ipsToWrite(), inst)
+			want[domain] = map[string]bool{}
+			want["*."+domain] = map[string]bool{}
 			if _, err := client.ReplaceRewrites(want); err != nil {
 				log.Printf("[错误] [%s] 删除域名 %s 的重写记录失败: %v", inst.Name, domain, err)
 			}
@@ -1615,9 +1608,9 @@ func (s *Server) removeDomainFromInstances(domain string) {
 }
 
 // StartWatchdog 启动可达性守护协程：
-//   - 每分钟 TCP 探测当前生效 IP；
-//   - 不可达则依次轮换上次测速的 #2~#5；
-//   - 前 5 名全部不可达则触发重新测速；
+//   - 每分钟探测当前生效的 IP 是否仍能为托管域名服务（没有可校验的域名时退化为 TCP 探测）；
+//   - 不可用的 IP 用上次测速结果里靠后的可用候选补齐；
+//   - 生效 IP 与候选全部不可用则触发重新测速；
 //   - 测速无可用结果时按指数退避（1→2→4→…→60 分钟）重试。
 func (s *Server) StartWatchdog() {
 	s.mu.Lock()
@@ -1641,7 +1634,7 @@ func (s *Server) StartWatchdog() {
 			}
 		}
 	}()
-	fmt.Println("可达性守护已启动：每分钟探测当前生效 IP，故障时自动轮换备选")
+	fmt.Println("可达性守护已启动：每分钟探测当前生效 IP，故障时自动用备选补齐")
 }
 
 // StopWatchdog 停止守护协程（供测试与优雅关闭使用）。
@@ -1659,49 +1652,67 @@ func (s *Server) watchdogOnce() {
 	// 退避期内不动作
 	s.mu.Lock()
 	inBackoff := time.Now().Before(s.backoffUntil)
-	active := s.activeIP
+	active := append([]string(nil), s.activeIPs...)
 	running := s.running
+	s.probeTick++
+	tick := s.probeTick
 	s.mu.Unlock()
 	if inBackoff || running {
 		return
 	}
-	if active == "" {
-		// 尚无生效 IP：若已有测速结果则接管最优，否则等首次测速完成
-		ips := s.candidateIPs()
-		if len(ips) == 0 {
+	if len(active) == 0 {
+		// 尚无生效集合：若已有测速结果则接管，否则等首次测速完成
+		active = s.ipsToWrite()
+		if len(active) == 0 {
 			return
 		}
 		s.mu.Lock()
-		s.activeIP = ips[0]
+		s.activeIPs = active
 		s.mu.Unlock()
-		active = ips[0]
-		fmt.Printf("[守护] 接管当前最优 IP: %s\n", active)
+		fmt.Printf("[守护] 接管当前最优 IP: %s\n", strings.Join(active, ", "))
 	}
 
-	if s.probeAlive(active) {
+	// 逐个探测生效 IP 是否仍可使用
+	domain := s.probeDomain(tick)
+	var alive, dead []string
+	for _, ip := range active {
+		if s.probeUsable(ip, domain) {
+			alive = append(alive, ip)
+		} else {
+			dead = append(dead, ip)
+		}
+	}
+	if len(dead) == 0 {
 		return // 一切正常
 	}
-	fmt.Printf("[守护] 当前生效 IP %s 不可达，尝试轮换备选...\n", active)
+	fmt.Printf("[守护] 生效 IP %s 不可用，尝试用备选补齐...\n", strings.Join(dead, ", "))
 
-	// 依次尝试上次测速的 #2~#5（跳过当前已失效的 active）
+	// 从上次测速结果的候选里补齐到配置的数量（已失效的 IP 不再放回）
+	next := append([]string(nil), alive...)
 	for _, cand := range s.candidateIPs() {
-		if cand == active {
+		if len(next) >= s.writeCount() {
+			break
+		}
+		if containsString(active, cand) {
 			continue
 		}
-		if s.probeAlive(cand) {
-			fmt.Printf("[守护] 轮换到备选 IP: %s\n", cand)
-			if s.writeIPToInstances(cand) {
-				s.mu.Lock()
-				s.activeIP = cand
-				s.failStreak = 0
-				s.backoffUntil = time.Time{}
-				s.mu.Unlock()
-			}
-			return
+		if s.probeUsable(cand, domain) {
+			next = append(next, cand)
 		}
 	}
+	if len(next) > 0 {
+		if s.writeIPToInstances(next) {
+			s.mu.Lock()
+			s.activeIPs = next
+			s.failStreak = 0
+			s.backoffUntil = time.Time{}
+			s.mu.Unlock()
+			fmt.Printf("[守护] 当前生效 IP: %s\n", strings.Join(next, ", "))
+		}
+		return
+	}
 
-	// 前 5 名全部不可达：触发重新测速（指数退避）
+	// 生效 IP 与候选全部不可用：触发重新测速（指数退避）
 	s.mu.Lock()
 	s.failStreak++
 	backoff := time.Duration(1<<uint(s.failStreak-1)) * time.Minute // 1,2,4,... 封顶 60 分钟
@@ -1711,7 +1722,7 @@ func (s *Server) watchdogOnce() {
 	s.backoffUntil = time.Now().Add(backoff)
 	streak := s.failStreak
 	s.mu.Unlock()
-	fmt.Printf("[守护] 上次测速前 5 名均不可达，触发重新测速（第 %d 次，下次退避 %s）\n", streak, backoff)
+	fmt.Printf("[守护] 当前生效 IP 与候选均不可用，触发重新测速（第 %d 次，下次退避 %s）\n", streak, backoff)
 	if !s.triggerRun("watchdog") {
 		log.Printf("[守护] 触发测速失败：已有任务在运行")
 	}

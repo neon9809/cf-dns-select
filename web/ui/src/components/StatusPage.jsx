@@ -53,7 +53,12 @@ export default function StatusPage() {
         <div className="stat-row">
           {top3.length ? top3.map((r, i) => (
             <div className="stat" key={i}>
-              <div className="label">#{i + 1} {i === 0 ? '最快 IP' : '候选'}</div>
+              <div className="label">
+                #{i + 1} {i === 0 ? '最快 IP' : '候选'}
+                {r.served === false && r.serve_error !== '未校验' && (
+                  <span className="badge err" style={{ marginLeft: 6 }} title={r.serve_error}>不可用</span>
+                )}
+              </div>
               <div className={'value mono' + (i === 0 ? ' ok' : '')}>{r.ip}</div>
               <div className="label" style={{ marginTop: 4 }}>
                 {r.delay_ms.toFixed(1)} ms · {r.speed_mbps.toFixed(2)} MB/s{r.colo ? ' · ' + r.colo : ''}
@@ -69,6 +74,11 @@ export default function StatusPage() {
           </button>
           <span style={{ color: 'var(--err)', fontSize: 12.5 }}>{status.last_error || ''}</span>
         </div>
+        {status.validation_note && (
+          <div style={{ marginTop: 10 }}>
+            <span className="badge warn">{status.validation_note}</span>
+          </div>
+        )}
         <div className={'progress-wrap' + (running ? ' show' : '')}>
           <div className="progress-track">
             <div

@@ -145,9 +145,16 @@ func TestWatchdogProbeAndRotate(t *testing.T) {
 		t.Errorf("candidateIPs 应返回前 5 名，实际 %v", got)
 	}
 
-	// 3. watchdogOnce：activeIP 不可达且备选均不可达 → 触发测速 + 进入退避
+	// 3. watchdogOnce：生效 IP 与备选均不可达 → 触发测速 + 进入退避
+	// 没有托管域名时探测退化为 TCP 可达性。关闭 listener 让同一端口立即拒绝连接，候选 IP 也换成
+	// 回环地址：探测外部地址会等到超时，白白拖慢测试
+	ln.Close()
 	s.mu.Lock()
-	s.activeIP = "192.0.2.1" // TEST-NET-1，必然不可达
+	s.cfg.CustomDomains = nil
+	for i := range s.status.Results {
+		s.status.Results[i].IP = "127.0.0.1"
+	}
+	s.activeIPs = []string{"127.0.0.1"}
 	s.running = false
 	s.mu.Unlock()
 	s.watchdogOnce()
@@ -282,6 +289,53 @@ func TestConfigPartialUpdatePreservesOtherFields(t *testing.T) {
 	}
 }
 
+// 保存接口回传本次提交字段在服务端实际生效的值（applied）：被规范化过的字段
+// （如 write_count 收敛到 1~5）以回传值为准，界面据此回填，未提交的字段不回传。
+func TestConfigSaveEchoesEffectiveValues(t *testing.T) {
+	t.Setenv("DSA_CONFIG", filepath.Join(t.TempDir(), "config.json"))
+	s, err := New(newTestConfig(), "password123", mustParseCIDRs(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tok, err := s.sessions.newSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct{ body, field, want string }{
+		{`{"write_count":99}`, "write_count", "5"},
+		{`{"write_count":0}`, "write_count", "1"},
+		{`{"write_count":3}`, "write_count", "3"},
+		{`{"ip_version":"ipv4"}`, "ip_version", `"ipv4"`},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodPost, "/api/config", strings.NewReader(tc.body))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rr := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s: status %d: %s", tc.body, rr.Code, rr.Body.String())
+		}
+		var resp struct {
+			Applied map[string]json.RawMessage `json:"applied"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("%s: 应答解析失败: %v", tc.body, err)
+		}
+		if got := string(resp.Applied[tc.field]); got != tc.want {
+			t.Errorf("%s: 应回传生效值 %s，实际 %s", tc.body, tc.want, got)
+		}
+		if len(resp.Applied) != 1 {
+			t.Errorf("%s: 只应回传本次提交的字段，实际 %d 个: %v", tc.body, len(resp.Applied), resp.Applied)
+		}
+	}
+	if s.cfg.WriteCount != 3 || s.cfg.IPVersion != config.IPVersion4 || s.cfg.TestIPv6 {
+		t.Errorf("最终配置不符: write_count=%d ip_version=%s test_ipv6=%v",
+			s.cfg.WriteCount, s.cfg.IPVersion, s.cfg.TestIPv6)
+	}
+}
+
 // 添加托管域名时，应从各实例自定义重写表中清理同名（含 *. 形式）条目。
 func TestAddDomainRemovesConflictingManualRewrites(t *testing.T) {
 	t.Setenv("DSA_CONFIG", filepath.Join(t.TempDir(), "config.json"))
@@ -330,7 +384,7 @@ func TestAddDomainRemovesConflictingManualRewrites(t *testing.T) {
 
 // 包含子域的域名应同时写入裸域名与 *. 通配两条记录；未包含子域的清理 *. 残留。
 func TestBuildWantWildcardBothForms(t *testing.T) {
-	want := buildWant([]string{"*.a.com", "b.com"}, "1.1.1.1")
+	want := buildWant([]string{"*.a.com", "b.com"}, []string{"1.1.1.1"})
 	if !want["*.a.com"]["1.1.1.1"] {
 		t.Error("通配形式应写入 IP")
 	}
