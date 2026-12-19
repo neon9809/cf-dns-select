@@ -24,7 +24,7 @@ func newTestConfig() *config.Config {
 	return config.Default()
 }
 
-func mustParseCIDRs(t *testing.T) *cidrList {
+func mustParseCIDRs(t *testing.T) *CIDRList {
 	t.Helper()
 	cl, err := ParseCIDRs("127.0.0.1/32")
 	if err != nil {

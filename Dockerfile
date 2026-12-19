@@ -16,13 +16,10 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
+# 应用自带接入统一网关 / 反向代理的能力（Unix socket 监听 + 访问前缀处理），不需要额外的入口程序
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
     -ldflags "-s -w -X main.version=${VERSION}" \
     -o /cf-dns-select .
-
-# 飞牛 fnOS 应用包专用的统一网关入口（反向代理）。通用 Docker 部署不会启动它。
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" \
-    -o /fnos-launcher ./fnos/cmd/fnos-launcher
 
 # ---- 运行阶段 ----
 FROM alpine:3.20
@@ -32,7 +29,6 @@ RUN apk add --no-cache ca-certificates tzdata && \
 
 WORKDIR /app
 COPY --from=builder /cf-dns-select /usr/local/bin/cf-dns-select
-COPY --from=builder /fnos-launcher /usr/local/bin/fnos-launcher
 COPY ip.txt ipv6.txt /app/
 
 # 数据目录：config.json 持久化在此
@@ -42,8 +38,9 @@ USER dsa
 ENV DSA_CONFIG=/app/data/config.json
 EXPOSE 8080
 
-HEALTHCHECK --interval=60s --timeout=5s --start-period=10s \
-    CMD port="${DSA_LISTEN##*:}"; wget -qO- "http://127.0.0.1:${port:-8080}/api/health" >/dev/null 2>&1 || exit 1
+# 健康检查按 DSA_LISTEN 指定的监听方式直连应用（TCP 或 Unix socket），不经过宿主机端口
+HEALTHCHECK --interval=60s --timeout=8s --start-period=10s \
+    CMD ["cf-dns-select", "-healthcheck"]
 
 ENTRYPOINT ["cf-dns-select"]
 CMD []

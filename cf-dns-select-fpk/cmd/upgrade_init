@@ -1,5 +1,9 @@
 #!/bin/bash
+### upgrade_init：升级前确认数据目录存在（已存在时不动）。
+# 容器以应用包用户的身份运行，数据目录必须归它所有。目录不存在时在这里由包用户先建好，
+# 避免挂载一个不存在的目录时 Docker 把它代建为 root 所有。旧版本留下的目录属主不对的情况，
+# 由升级回调与启动脚本检查处理。
 
-### upgrade_init（cf-dns-select 沙箱无需额外处理）
+mkdir -p "${TRIM_PKGVAR}/data" 2>/dev/null || true
 
 exit 0

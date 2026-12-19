@@ -176,6 +176,11 @@ func resolveCfgPath() string {
 	return cfgPath
 }
 
+// Path 返回配置文件路径（启动日志用它定位数据目录）。
+func Path() string {
+	return resolveCfgPath()
+}
+
 // Default 返回一份带合理默认值的配置。
 func Default() *Config {
 	return &Config{

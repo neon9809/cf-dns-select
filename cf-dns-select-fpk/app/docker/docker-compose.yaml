@@ -1,15 +1,14 @@
-# 飞牛应用包编排：Dashboard 不映射对外端口，对外访问全部经飞牛统一网关。
+# 飞牛应用包编排：单个容器，不映射、也不监听任何 TCP/UDP 端口。
 #
-# 两个容器共用同一镜像：
-#   cf-dns-select          应用本体。host 网络（IPv4/IPv6 测速需要真实网络栈），Dashboard 只监听本机回环；
-#   cf-dns-select-gateway  统一网关入口（镜像内的 fnos-launcher）。在应用目录下创建 app.sock，
-#                          把网关转来的 /app/cf-dns-select/… 反向代理到应用本体。
+# 访问方式与官方文档「Docker 应用接入统一网关」的写法一致：把应用安装目录 ${TRIM_APPDEST} 挂载进容器，
+# 应用本体直接在该目录下创建 Unix socket（app.sock）并监听它；飞牛统一网关把 /app/cf-dns-select 下的
+# 请求转发到这个 socket，访问前由飞牛校验登录状态，入口仅管理员可见。应用自身的登录密码照常生效
+# （初始密码见 manifest 应用简介，可在应用中心「应用设置」中修改）。
 #
-# 网络口径（应用审核关注点）：
-#   - 没有 ports 映射，宿主机上不出现任何对外监听端口；
-#   - 应用只监听 IPv4 回环地址 127.0.0.1，不监听 IPv6（不会出现公网 IPv6 端口）；
-#   - 两个容器都是 host 网络，本文件不定义任何 networks，Compose 不会创建 Docker 网桥
-#     （既不自建网桥，也无需接入 trim-default）。
+# 网络口径：
+#   - 没有 ports 映射，应用也不监听任何端口，宿主机上不出现任何对外监听；
+#   - host 网络只为测速拿到宿主机真实的 IPv4/IPv6 网络环境；本文件不定义任何 networks，
+#     Compose 不会创建 Docker 网桥（既不自建网桥，也无需接入 trim-default）。
 #
 # 通用 Docker 部署（仓库自带的 docker-compose.yml）不使用本文件，仍然直接访问应用端口。
 #
@@ -19,56 +18,34 @@ name: cf-dns-select
 
 services:
   cf-dns-select:
-    image: ghcr.io/neon9809/cf-dns-select:0.4.0-1
+    image: ghcr.io/neon9809/cf-dns-select:0.4.2
     container_name: cf-dns-select
     restart: unless-stopped
-    # host 模式：直接继承宿主网络栈。Dashboard 只监听 127.0.0.1，局域网访问不到这个端口；
-    # 端口来自 .env 的 BIND_PORT（与向导一致），只有网关入口容器经回环地址访问它。
     network_mode: host
+    # 以应用包用户的身份运行（官方文档的应用运行模型，与原生应用一致）：应用目录归它所有，才能在其中
+    # 创建 app.sock；数据目录同样归它所有。PUID / PGID 由生命周期脚本按飞牛给出的 TRIM_UID / TRIM_GID
+    # 写入同目录 .env；这里是脚本尚未执行时的兜底值。
+    user: "${PUID:-1000}:${PGID:-1000}"
     env_file:
       - ${TRIM_APPDEST}/docker/env/app.env
     environment:
-      # environment 的优先级高于 env_file：监听地址与来源白名单在这里固定，
-      # 不随包携带的 app.env（以及旧版本遗留的主副本）变化
-      DSA_LISTEN: "127.0.0.1:${BIND_PORT:-8080}"
-      # 只监听 IPv4 回环地址，来源白名单也只放行 IPv4 回环（网关入口容器与本容器同在 host 网络，
-      # 应用看到的来源 IP 恒为 127.0.0.1）
-      DSA_ALLOWED_CIDRS: "127.0.0.1/32"
+      # environment 的优先级高于 env_file：监听地址与访问前缀在这里固定，不随 app.env
+      #（以及旧版本遗留的主副本）变化。socket 位于挂载进来的应用目录，宿主机路径为
+      # ${TRIM_APPDEST}/app.sock，与 app/ui/config 的 gatewaySocket 对应。
+      DSA_LISTEN: unix:/app/target/app.sock
+      DSA_BASE_PATH: /app/cf-dns-select
+      # 登录框下方的提示文字：写明初始密码（应用简介里也有），可在应用中心「应用设置」中修改
+      DSA_LOGIN_HINT: "初始密码为 wwwwwwww（8 个字母 w），可在飞牛「应用设置」中修改"
       DSA_CONFIG: /app/data/config.json
       DSA_COLO_IP_DB: /app/data/colo_ip_db.json
     volumes:
-      - ${TRIM_PKGVAR}/data:/app/data
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-
-  cf-dns-select-gateway:
-    image: ghcr.io/neon9809/cf-dns-select:0.4.0-1
-    container_name: cf-dns-select-gateway
-    restart: unless-stopped
-    # 应用目录（下方挂载为 /app/target）归应用包用户所有：以包用户身份运行，才有权在其中创建
-    # app.sock。镜像默认用户是 uid 1000；优先用飞牛提供的 TRIM_UID / TRIM_GID，
-    # 取不到时回退到 .env 的 PUID / PGID（由生命周期脚本按包用户写入）。
-    user: "${TRIM_UID:-${PUID:-1000}}:${TRIM_GID:-${PGID:-1000}}"
-    # 与应用本体同在 host 网络，经回环地址访问它
-    network_mode: host
-    entrypoint: ["/usr/local/bin/fnos-launcher"]
-    environment:
-      # 飞牛统一网关连接的是宿主机 ${TRIM_APPDEST}/app.sock
-      FNOS_SOCKET: /app/target/app.sock
-      FNOS_UPSTREAM: "http://127.0.0.1:${BIND_PORT:-8080}"
-      FNOS_PREFIX: /app/cf-dns-select
-    volumes:
       - ${TRIM_APPDEST}:/app/target
-    depends_on:
-      - cf-dns-select
+      - ${TRIM_PKGVAR}/data:/app/data
     healthcheck:
-      # 经 socket 探测应用是否就绪；应用没起来时入口返回 503 提示页
-      test: ["CMD", "/usr/local/bin/fnos-launcher", "-check"]
+      # 探测进程在容器内按监听地址直连应用（Unix socket），不经过宿主机端口
+      test: ["CMD", "cf-dns-select", "-healthcheck"]
       interval: 30s
-      timeout: 5s
+      timeout: 8s
       retries: 3
       start_period: 20s
     logging:

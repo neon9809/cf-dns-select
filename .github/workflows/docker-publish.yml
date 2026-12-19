@@ -139,16 +139,41 @@ jobs:
           if missing:
               sys.exit("镜像缺少 %s，而应用包声明了 platform=all" % ", ".join(missing))
           PY
-          # 应用包的编排依赖镜像里的两个程序：实际拉下来核对，并核对内置版本号与 git 标签一致
+          # 应用包依赖镜像的两件事：以 Unix socket 监听（统一网关入口）、按监听地址自检。
+          # 实际跑起来核对，并核对内置版本号与 git 标签一致。
           docker pull --quiet "${IMAGE}:${TAG}" >/dev/null
-          docker run --rm --entrypoint /bin/sh "${IMAGE}:${TAG}" -c \
-            'test -x /usr/local/bin/cf-dns-select && test -x /usr/local/bin/fnos-launcher'
           GOT_VERSION="$(docker run --rm --entrypoint /usr/local/bin/cf-dns-select "${IMAGE}:${TAG}" -v)"
           echo "镜像内置版本: ${GOT_VERSION}"
           case "${GOT_VERSION}" in
             *" ${GITHUB_REF_NAME}") ;;
             *) echo "::error::镜像内置版本（${GOT_VERSION}）与 git 标签（${GITHUB_REF_NAME}）不一致"; exit 1 ;;
           esac
+
+          # 与飞牛包的编排同构：挂载一个目录、以当前用户身份运行、只在 socket 上监听并带访问前缀
+          RUN_DIR="$(mktemp -d)"
+          SOCK_DIR="${RUN_DIR}/target"; DATA_DIR="${RUN_DIR}/data"
+          mkdir -p "${SOCK_DIR}" "${DATA_DIR}"
+          CID="$(docker run -d --rm --network none --user "$(id -u):$(id -g)" \
+            -e DSA_LISTEN=unix:/app/target/app.sock -e DSA_BASE_PATH=/app/cf-dns-select -e DSA_PASSWORD=ci-check-pass \
+            -v "${SOCK_DIR}:/app/target" -v "${DATA_DIR}:/app/data" "${IMAGE}:${TAG}")"
+          trap 'docker rm -f "${CID}" >/dev/null 2>&1 || true' EXIT
+          READY=""
+          for _ in $(seq 1 30); do
+            if docker exec "${CID}" cf-dns-select -healthcheck >/dev/null 2>&1; then READY=1; break; fi
+            sleep 1
+          done
+          if [ -z "${READY}" ]; then
+            docker logs "${CID}"
+            echo "::error::镜像没有在 Unix socket 上就绪（飞牛包依赖这个行为）"
+            exit 1
+          fi
+          test -S "${SOCK_DIR}/app.sock" || { echo "::error::宿主机侧没有出现 app.sock"; exit 1; }
+          SOCK_PERM="$(stat -c %a "${SOCK_DIR}/app.sock")"
+          [ "${SOCK_PERM}" = "666" ] || { echo "::error::socket 权限应为 666，实际 ${SOCK_PERM}"; exit 1; }
+          LISTENERS="$(docker exec "${CID}" netstat -lnt 2>/dev/null | tail -n +3 || true)"
+          [ -z "${LISTENERS}" ] || { echo "::error::镜像出现了 TCP 监听：${LISTENERS}"; exit 1; }
+          docker rm -f "${CID}" >/dev/null
+          trap - EXIT
 
       - name: 版本一致性检查（tag = manifest = compose image tags）
         if: startsWith(github.ref, 'refs/tags/')
@@ -326,27 +351,60 @@ jobs:
                   inner_names = inner.getnames()
                   compose = inner.extractfile("docker/docker-compose.yaml").read().decode()
                   ui_config = inner.extractfile("ui/config").read().decode()
+                  app_env = inner.extractfile("docker/env/app.env").read().decode()
               for must in ("docker/docker-compose.yaml", "docker/.env", "docker/env/app.env", "ui/config"):
                   assert must in inner_names, "app.tgz 缺少: " + must
               assert (":" + ver) in compose, "compose 镜像标签未固定为 :%s" % ver
 
-              # 本包只经飞牛统一网关访问，不映射对外端口。以下是审核口径，逐条核对，防止以后被改坏。
+              # 飞牛应用包：只经统一网关访问（应用本体直接监听应用目录下的 socket），不映射、也不监听任何端口。
+              # 以下是审核口径与既定设计，逐条核对，防止以后被改坏。
               ui = json.loads(ui_config)[".url"]
               assert list(ui) == ["cf-dns-select.main"], "应只有一个统一网关入口: %s" % list(ui)
               entry = ui["cf-dns-select.main"]
               assert entry.get("gatewayPrefix") == "/app/cf-dns-select", entry
               assert entry.get("gatewaySocket") == "app.sock", entry
               assert not entry.get("port"), "统一网关入口不应声明 port: %s" % entry
+              # 应用包带固定的初始密码：入口必须仅管理员可见，网关前的这一道由飞牛的登录与管理员身份把关
+              assert entry.get("allUsers") is False and entry.get("control", {}).get("accessPerm") == "readonly", \
+                  "带固定初始密码的应用入口应仅管理员可见（allUsers=false + control.accessPerm=readonly）: %s" % entry
               assert not re.search(r"(?m)^service_port\s*=", mf), "只经统一网关访问的应用不应声明 service_port"
 
               assert not re.search(r"(?m)^\s*ports:\s*$", compose), "本包不映射对外端口，compose 不应出现 ports"
               assert not re.search(r"(?m)^networks:\s*$", compose), "本包不应定义 Docker 网络（不自建网桥）"
-              assert compose.count("network_mode: host") == compose.count("container_name:"), "每个服务都应是 host 网络"
-              assert re.search(r'DSA_LISTEN:\s*"?127\.0\.0\.1:', compose), "应用本体应只监听 IPv4 回环地址 127.0.0.1"
-              assert 'DSA_ALLOWED_CIDRS: "127.0.0.1/32"' in compose, "来源白名单应固定为 IPv4 回环地址"
-              assert "${TRIM_APPDEST}:/app/target" in compose, "统一网关入口必须挂载 ${TRIM_APPDEST}"
-              assert "/usr/local/bin/fnos-launcher" in compose and "FNOS_SOCKET: /app/target/app.sock" in compose, \
-                  "缺少统一网关入口 service"
+              assert compose.count("container_name:") == 1, "本包只有一个容器（应用本体即统一网关入口）"
+              assert compose.count("network_mode: host") == 1, "应用本体使用 host 网络"
+              assert re.search(r'DSA_LISTEN:\s*"?unix:/app/target/app\.sock"?', compose), \
+                  "应用本体应直接监听应用目录下的 socket（unix:/app/target/app.sock）"
+              assert "DSA_BASE_PATH: /app/cf-dns-select" in compose, "应用本体需要知道统一网关的访问前缀"
+              assert "DSA_ALLOWED_CIDRS" not in compose, "socket 监听没有来源地址，不应再下发来源白名单"
+              assert "${TRIM_APPDEST}:/app/target" in compose, "必须挂载 ${TRIM_APPDEST}，宿主机网关连接的是应用目录下的 app.sock"
+              assert "${TRIM_PKGVAR}/data:/app/data" in compose, "业务数据目录应持久化到 ${TRIM_PKGVAR}/data"
+              assert 'user: "${PUID:-1000}:${PGID:-1000}"' in compose, "容器应以应用包用户的身份运行（PUID/PGID 由生命周期脚本同步）"
+              assert "fnos-launcher" not in compose and "cf-dns-select-gateway" not in compose, "不再有独立的入口容器"
+              assert '"cf-dns-select", "-healthcheck"' in compose, "健康检查应使用 cf-dns-select -healthcheck"
+
+              # 初始密码：随包默认值、四个生命周期脚本、应用简介三处一致；向导不再出现端口
+              scripts = {s: t.extractfile("cmd/" + s).read().decode()
+                         for s in ("main", "install_callback", "upgrade_callback", "config_callback")}
+              initial = [re.search(r"(?m)^INITIAL_PASSWORD='([^']*)'", b).group(1) for b in scripts.values()]
+              assert initial == ["wwwwwwww"] * 4, "四个生命周期脚本的初始密码不一致: %s" % initial
+
+              # 四个脚本各自独立执行、不能 source 公共库，公共块（密码写法 / 主副本 / 数据目录自检 / 旧容器清理）必须逐字相同
+              def common_block(text):
+                  start = text.index('CONTAINER="cf-dns-select"')
+                  fn = text.index("remove_legacy_containers() {", start)
+                  return text[start:text.index("\n}\n", fn) + 3]
+              assert len({common_block(b) for b in scripts.values()}) == 1, "四个生命周期脚本的公共块不一致"
+
+              assert "DSA_PASSWORD='wwwwwwww'" in app_env, "随包 env/app.env 应带初始密码"
+              assert "wwwwwwww" in mf, "初始密码必须写在 manifest 应用简介里（飞牛用户从这里获知）"
+              initial = re.findall(r"(?m)^INITIAL_PASSWORD='([^']*)'", "".join(
+                  t.extractfile("cmd/" + s).read().decode() for s in ("main", "install_callback", "upgrade_callback", "config_callback")))
+              assert initial == ["wwwwwwww"] * 4, "四个生命周期脚本的初始密码不一致: %s" % initial
+              for w in ("wizard/install", "wizard/config"):
+                  body = t.extractfile(w).read().decode()
+                  assert "wizard_port" not in body, "%s 不应再出现端口字段" % w
+                  assert "wwwwwwww" in body, "%s 应写明初始密码" % w
 
               if signed:
                   for must in ("META-INF/signature.json", "META-INF/checksums.json", "META-INF/developer.crt"):

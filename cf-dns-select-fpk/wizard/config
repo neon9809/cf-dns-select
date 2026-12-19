@@ -1,37 +1,15 @@
 [
   {
-    "stepTitle": "内部端口",
-    "items": [
-      {
-        "type": "tips",
-        "helpText": "应用不映射对外端口，经飞牛统一网关访问；此端口只用于应用在本机内部监听（仅 IPv4 回环地址 127.0.0.1，不监听 IPv6），一般无需修改。修改提交后会自动重建容器使其生效。"
-      },
-      {
-        "type": "text",
-        "field": "wizard_port",
-        "label": "内部监听端口（100-65535）",
-        "initValue": "8080",
-        "rules": [
-          { "required": true, "message": "请填写内部监听端口" },
-          {
-            "pattern": "^([1-9]\\d{2,3}|[1-5]\\d{4}|6[0-4]\\d{3}|65[0-4]\\d{2}|655[0-2]\\d|6553[0-5])$",
-            "message": "请输入 100-65535 之间的端口号"
-          }
-        ]
-      }
-    ]
-  },
-  {
     "stepTitle": "登录与时区",
     "items": [
       {
         "type": "tips",
-        "helpText": "登录密码留空提交时保留原密码不变。"
+        "helpText": "应用经飞牛统一网关访问（仅管理员可见），不映射、也不监听任何端口，无需其他设置。\n初始登录密码为 wwwwwwww（8 个字母 w），仍在使用的话建议在这里改掉；留空提交则保留原密码不变。"
       },
       {
         "type": "password",
         "field": "wizard_password",
-        "label": "Dashboard 登录密码（留空保持不变）"
+        "label": "Dashboard 登录密码（留空保持不变，建议不少于 8 位）"
       },
       {
         "type": "select",

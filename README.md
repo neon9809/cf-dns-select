@@ -130,13 +130,16 @@ docker logs cf-dns-select | grep -A 3 "随机"
 
 | 项 | 默认 | 说明 |
 |---|---|---|
-| `-listen` | `0.0.0.0:8080` | Dashboard 监听地址 |
+| `-listen` | `0.0.0.0:8080` | Dashboard 监听地址：TCP 地址，或 `unix:<socket 路径>`（只监听 Unix socket，交给本机的反向代理 / 网关转发） |
 | `-config` | `./config.json` | 配置文件路径 |
 | `-once` | 关 | 只测速一次并写入后退出（适合 cron） |
-| `DSA_ALLOWED_CIDRS` | **无（必须配置）** | 允许访问 Dashboard 的来源网段，逗号分隔；未配置时进程拒绝启动 |
+| `-healthcheck` | 关 | 按监听地址探测 Dashboard 是否就绪后退出，未就绪时以非 0 状态退出（容器健康检查用） |
+| `DSA_ALLOWED_CIDRS` | TCP 监听时**必须配置** | 允许访问 Dashboard 的来源网段，逗号分隔；TCP 监听未配置时进程拒绝启动。Unix socket 监听没有来源地址，不适用（设置了也会被忽略） |
 | `DSA_PASSWORD` | 随机生成 | Dashboard 登录密码；未设置时每次启动生成新随机密码并打印到日志 |
 | `DSA_CONFIG` | — | 同 `-config` |
-| `DSA_LISTEN` | — | 同 `-listen`（命令行显式传参时优先） |
+| `DSA_LISTEN` | — | 同 `-listen`（命令行显式传参时优先）。`unix:<路径>`（或 `unix://<路径>`）时只监听 socket，权限 0666，供本机别的用户身份运行的代理连接 |
+| `DSA_BASE_PATH` | 无 | 应用部署在某个访问前缀下、且转发时保留前缀时填写（如 `/app/cf-dns-select`）：请求去掉前缀再处理，页面 / 脚本 / 跳转里的地址改回带前缀，会话 Cookie 作用域收窄到该前缀 |
+| `DSA_LOGIN_HINT` | 无 | 自定义登录框下方的提示文字（如写明平台约定的初始密码）；不设置时提示到容器日志里找密码 |
 | `DSA_COLO_IP_DB` | 跟随 IP 段文件目录 | IP→地区 学习库路径；Docker 部署建议设为 `/app/data/colo_ip_db.json` 以随数据卷持久化 |
 | `DSA_SECURE_COOKIES` | 关 | 置 `1` 后会话 cookie 携带 `Secure` 标志；**置于 HTTPS 反向代理之后时必须开启**，否则 cookie 明文传输 |
 
@@ -197,7 +200,10 @@ Technitium 没有专门的「DNS 重写」接口。本工具按官方文档 `zon
 
 - **CIDR 白名单只保护 API 接口**：静态页面与 `/api/health`（仅返回存活状态）对白名单外来源开放。这是有意设计——健康检查供容器/负载均衡探测使用；静态页不含任何数据（数据全部经鉴权 API 加载）。若需完全封锁，请在防火墙层面限制端口。
 - **不支持 `X-Forwarded-For`**：来源 IP 判定始终基于 TCP 对端地址（`RemoteAddr`），不信任任何请求头，避免伪造头绕过白名单。
+- socket 监听时应用不读取代理附加的用户信息头（`X-Trim-*`、`X-Real-IP` 等）：这些头可被直连 socket 的本机进程伪造，鉴权只认应用自己的会话。
 - 显式设置的 `DSA_PASSWORD` 长度不足 8 位时启动会打印警告（不拒绝启动）。
+- **Unix socket 监听（`DSA_LISTEN=unix:<路径>`）**：应用不监听任何端口，网络上连不到它；socket 权限为 0666，
+  能连上的只有本机进程，接口仍需登录。适合交给本机的反向代理或系统网关（如飞牛统一网关）转发。
 - **端口映射模式只在 IPv4 上发布端口**：`docker-compose.yml` 的示例写法是 `"0.0.0.0:8080:8080"`。
   不写宿主机地址时 Docker 会同时监听 IPv6，宿主机有公网 IPv6 地址时端口可能直接暴露到公网。
 
@@ -206,12 +212,13 @@ Technitium 没有专门的「DNS 重写」接口。本工具按官方文档 `zon
 飞牛应用商店里的「CF DNS 优选」用的是同一份镜像，只是外面套了一层 `.fpk` 应用包
 （源码在 `cf-dns-select-fpk/`）。与通用 Docker 部署的区别只在访问入口：
 
-- **不映射对外端口**：应用本体只监听 IPv4 回环地址 `127.0.0.1:<内部端口>`（默认 8080），从飞牛桌面打开，
-  经系统统一网关访问（访问前由飞牛校验登录状态）。应用自己的登录密码照常生效。
-- **统一网关入口**：镜像里附带一个只在飞牛包里启动的小程序 `fnos-launcher`（源码在 `fnos/`）。
-  它监听应用目录下的 Unix socket，把网关转来的 `/app/cf-dns-select/…` 请求去掉前缀后转给应用本体，
-  并把页面、脚本和跳转里的地址改回带前缀——应用本体不需要为统一网关做任何改造。
-- 安装向导里确认使用声明、设置内部端口、登录密码与时区；升级时原有端口、密码、时区自动保留。
+- **不映射、也不监听任何端口**：应用本体直接监听应用目录下的 Unix socket，从飞牛桌面打开，
+  经系统统一网关访问（访问前由飞牛校验登录状态，入口仅管理员可见）。
+- **访问前缀**：网关转发时保留 `/app/cf-dns-select` 前缀，应用按 `DSA_BASE_PATH` 处理
+  （去掉前缀、页面与跳转里的地址改回带前缀、会话 Cookie 作用域收窄），见 `web/basepath/`。
+  这是镜像内置的通用能力，通用部署不设这个变量即可。
+- 应用包带一个固定的初始登录密码（见应用简介，可在「应用设置」中修改）；通用 Docker 部署不设初始密码。
+- 安装向导里确认使用声明、选择时区（密码可留空）；升级时密码与时区自动保留。
 
 构建、升级迁移与审核说明见 [cf-dns-select-fpk/README.md](cf-dns-select-fpk/README.md)。
 Release 里同时提供已签名的 `.fpk` 安装包与 `SHA256SUMS.txt`。
@@ -237,6 +244,24 @@ server {
     }
 }
 ```
+
+也可以让应用只监听 Unix socket、由同机的反代转发（应用不占用任何端口，不需要来源白名单）：
+
+```yaml
+environment:
+  DSA_LISTEN: unix:/app/data/app.sock   # 权限 0666，Nginx 的工作进程即可连接
+  DSA_BASE_PATH: /dns                   # 仅当反代保留路径前缀时才需要（见下）
+```
+
+```nginx
+location /dns/ {
+    proxy_pass http://unix:/path/to/app.sock;   # 保留 /dns 前缀转发；应用按 DSA_BASE_PATH 去掉前缀
+}
+```
+
+**部署在子路径下**：反代保留路径前缀转发时（如 `/dns/` → 应用收到 `/dns/api/…`），设置
+`DSA_BASE_PATH=/dns`，应用会去掉前缀再处理，并把页面、脚本和跳转里的地址改回带前缀；
+会话 Cookie 的作用域也收窄到该前缀（同源下与其他应用互不干扰）。反代自己去掉前缀时则不需要设置。
 
 ## HTTP API
 
@@ -270,9 +295,9 @@ adguard/       AdGuard Home 客户端（多实例、重试、原子更新）
 dns/           其余 DNS 实例适配（Technitium；dnsmasq / SmartDNS / MosDNS 的规则文件写入）
 speedtest/     测速内核封装（包级互斥，非并发安全契约显式化）
 web/           Dashboard API + 内嵌前端（go:embed static）
+web/basepath/  访问前缀处理：反向代理 / 系统网关保留前缀转发时，去掉前缀并改写页面地址与 Cookie 作用域
 web/ui/        React 前端源码（Vite，构建产物输出到 web/static）
 task/ utils/   CloudflareSpeedTest 测速内核（上游代码，含少量健壮性修复）
-fnos/          飞牛 fnOS 应用包专用的统一网关入口 fnos-launcher（反向代理，通用部署不使用）
 cf-dns-select-fpk/  飞牛 fnOS 应用包（compose、安装向导、生命周期脚本）
 fpk-sandbox/   fpk 校验 / 打包 CLI（fpksb）
 Dockerfile     多架构镜像构建（amd64 / arm64）

@@ -2,16 +2,19 @@
 package web
 
 import (
+	"bytes"
 	"crypto/tls"
 	"embed"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"io/fs"
 	"log"
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -78,7 +81,7 @@ type Server struct {
 	cfg *config.Config
 
 	password     string        // Dashboard 登录密码（首次启动随机生成并打印到日志）
-	allowedCIDRs *cidrList     // 允许访问的来源网段（必须显式配置）
+	allowedCIDRs *CIDRList     // 允许访问的来源网段（必须显式配置）
 	sessions     *sessionStore // 会话存储
 	loginLimit   *loginLimiter // 登录防爆破（按来源 IP 失败锁定）
 
@@ -120,7 +123,7 @@ func topResults(results []speedtest.Result) []speedtest.Result {
 // New 创建 dashboard 服务。
 // password 为空时自动生成随机密码（调用方负责打印到日志）；
 // cidrs 为必须显式配置的来源白名单。
-func New(cfg *config.Config, password string, cidrs *cidrList) (*Server, error) {
+func New(cfg *config.Config, password string, cidrs *CIDRList) (*Server, error) {
 	if password == "" {
 		return nil, fmt.Errorf("Dashboard 登录密码不能为空")
 	}
@@ -160,6 +163,9 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/api/login", limitBody(http.HandlerFunc(s.handleLogin)))
 	mux.Handle("/api/logout", limitBody(http.HandlerFunc(s.handleLogout)))
 	mux.HandleFunc("/api/health", s.handleHealth)
+	// 首页单独处理（可带登录提示，见 serveIndex）；其余静态资源交给 FileServer
+	mux.HandleFunc("/{$}", serveIndex)
+	mux.HandleFunc("/index.html", serveIndex)
 	sub, _ := fs.Sub(staticFS, "static")
 	mux.Handle("/", http.FileServer(http.FS(sub)))
 
@@ -193,6 +199,30 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// loginHintMeta 登录页读取的 meta 标签名：登录框下方的提示文字。
+const loginHintMeta = "dsa-login-hint"
+
+// serveIndex 输出首页。设置了 DSA_LOGIN_HINT 时把提示写进页面的 meta 标签，登录框据此显示；
+// 不设置则原样输出（默认提示为「查阅容器日志获取访问密码」）。集成到别的平台、有自己约定的
+// 初始密码时用它来说明，例如飞牛应用包。
+func serveIndex(w http.ResponseWriter, r *http.Request) {
+	page, err := staticFS.ReadFile("static/index.html")
+	if err != nil {
+		http.Error(w, "index.html not found", http.StatusInternalServerError)
+		return
+	}
+	body := page
+	if hint := strings.TrimSpace(os.Getenv("DSA_LOGIN_HINT")); hint != "" {
+		tag := `<head><meta name="` + loginHintMeta + `" content="` + html.EscapeString(hint) + `">`
+		body = bytes.Replace(page, []byte("<head>"), []byte(tag), 1)
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(body)
+	}
 }
 
 // handleHealth 无需鉴权的只读健康检查端点（供容器 HEALTHCHECK / 负载均衡探测）。

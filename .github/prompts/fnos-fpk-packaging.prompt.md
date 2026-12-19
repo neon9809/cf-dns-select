@@ -109,46 +109,67 @@ services: ...
       name: trim-default
   ```
 
-#### 方案 A：统一网关入口（不映射对外端口，cf-dns-select 0.4.0 的做法）
+#### 方案 A：纯 socket（不映射、也不监听任何端口，cf-dns-select 0.4.2 的做法）
 
-应用本体不需要适配 socket 与前缀，由一个单独的「入口容器」做反向代理：
+与官方文档「Docker 应用接入统一网关」的写法一致：把应用安装目录 `${TRIM_APPDEST}` 挂进容器，
+**应用本体直接在该目录下创建 socket**。只有一个 service，没有入口容器，宿主机上没有任何监听端口。
 
 1. `app/ui/config` 注册网关入口（`protocol` / `port` 被忽略，manifest 不需要 `service_port`，
-   并设 `checkport=false`）：
+   并设 `checkport=false`）。仅管理员使用的应用用官方的「限制仅管理员可见」写法
+   （`allUsers: false` + `control.accessPerm: "readonly"`）——网关只校验登录状态，不区分管理员；
+   带公开的固定初始密码时这一条必须有：
 
    ```json
    { ".url": { "myapp.main": {
        "title": "My App", "icon": "images/icon_{0}.png", "type": "iframe", "protocol": "",
        "gatewayPrefix": "/app/myapp", "gatewaySocket": "app.sock",
-       "url": "/app/myapp", "allUsers": true } } }
+       "url": "/app/myapp", "allUsers": false,
+       "control": { "accessPerm": "readonly" } } } }
    ```
 
-2. compose 两个 service、同一个镜像：
-   - 应用本体：`network_mode: host`，只监听 `127.0.0.1:${BIND_PORT}`（compose 的 `environment`
-     固定监听地址与来源白名单，优先级高于 `env_file`，旧配置里残留的值不会生效）；
-   - 入口容器：`network_mode: host`，`entrypoint` 指向镜像里的反向代理程序，
-     `volumes: ${TRIM_APPDEST}:/app/target`，在 `/app/target/app.sock` 监听，
-     `user: "${TRIM_UID:-${PUID:-1000}}:${TRIM_GID:-${PGID:-1000}}"`；
-   - 入口容器的 healthcheck 用反向代理自带的 `-check`（经 socket 请求 `/api/health`）。
+2. compose 一个 service：
+   - `volumes: ${TRIM_APPDEST}:/app/target`，在 `/app/target/app.sock` 监听（宿主机路径即
+     `${TRIM_APPDEST}/app.sock`，对应入口的 `gatewaySocket`）；
+   - `user: "${PUID:-1000}:${PGID:-1000}"`——以应用包用户的身份运行（官方的应用运行模型：应用以专用
+     包用户运行、数据保存在应用目录内）。`PUID` / `PGID` 由生命周期脚本按 `TRIM_UID` / `TRIM_GID`
+     写进随包 `.env`；不要依赖 compose 环境里有 `TRIM_UID`（文档只列了 `TRIM_APPDEST`、`TRIM_PKGVAR` 等）；
+   - 监听地址、访问前缀等写在 `environment`（优先级高于 `env_file`，旧配置里残留的值不会生效）；
+   - `network_mode: host` 只在确实需要宿主网络栈时使用（如 IPv6 测速）；应用不监听端口，所以不暴露任何服务；
+   - healthcheck 用应用自带的自检命令（按监听地址直连，TCP 或 socket 都行）。
 
-3. 反向代理要做的事（参考仓库 `fnos/launcher/proxy.go`）：
-   - 官方网关**保留前缀**转发（`GET /app/myapp/list`）→ 去掉前缀再转给应用；
-   - 返回的 HTML / JS 里根路径地址（`/assets/…`、`/api/…`）改回带前缀的绝对地址，`Location` 同理；
-     其余响应（接口 JSON、样式、图片）原样放行；
-   - 网关附加的 `X-Trim-Userid` / `X-Trim-Isadmin` / `X-Trim-Username` 不往下传
-     （应用不使用用户上下文时不要让它看到这些可被本机进程伪造的头）；
-   - 应用的会话 Cookie `Path=/` 收窄到前缀——统一网关下所有应用与飞牛系统界面**同源**，
-     否则同一主机上的其他应用会收到本应用的登录令牌；设置与清除走同一条改写路径；
-   - 应用连不上时返回可读的 503 提示页；socket 权限 0666，宿主机网关才能连接。
+3. 应用本体要具备的三件事（参考仓库 `web/basepath/` 与 `main.go`）：
+   - **`unix:<路径>` 监听**，socket 权限 0666（宿主机网关以别的用户身份连接）。socket 要在创建时就以 0666
+     诞生——临时把进程的 umask 设成 `0111` 再 `listen`——不要依赖事后 `chmod`：共享目录类文件系统
+     （Docker Desktop 的 virtiofs 等）对 socket `chmod` 会报 `invalid argument`。能连上 socket 的只有本机
+     进程，接口仍需登录；
+   - **访问前缀处理**（官方网关**保留前缀**转发，`GET /app/myapp/list`）：请求去掉前缀再处理；返回的
+     HTML / JS 里根路径地址（`/assets/…`、`/api/…`）改回带前缀的绝对地址，`Location` 同理；其余响应
+     （接口 JSON、样式、图片）原样放行。应用的会话 Cookie `Path=/` 收窄到前缀——统一网关下所有应用与
+     飞牛系统界面**同源**，否则同一主机上的其他应用会收到本应用的登录令牌；设置与清除走同一条改写路径。
+     HEAD 请求按 GET 执行、只输出响应头：改写会改变正文长度，而 `http.FileServer` 对 HEAD 不输出正文，
+     不这样做 HEAD 的 `Content-Length` 就与 GET 对不上；
+   - **socket 监听时不要求来源白名单**（没有来源地址），也不读取网关附加的 `X-Trim-*` 头
+     （可被直连 socket 的本机进程伪造，应用不使用用户上下文时不要让它看到）。
 
-4. **入口容器以包用户身份运行**：应用目录归包用户所有，只有它能在 `${TRIM_APPDEST}` 下创建 socket。
-   生命周期脚本把 `PUID=${TRIM_UID:-$(id -u)}`、`PGID=${TRIM_GID:-$(id -g)}` 写进随包 `.env` 作为回退。
-   应用中心可能在回调前先用默认值（uid 1000）拉起过入口容器——它创建不了 socket 会反复重启，
-   回调同步 `.env` 并 `compose up -d` 后即恢复，`cmd/main start` 的 reconcile 也会纠正运行身份。
+4. **应用中心可能在回调前就用随包默认值拉起容器**（`PUID=1000`）：包用户的目录里建不了 socket，容器
+   反复重启。回调与 `cmd/main start` 同步 `.env` 后按运行身份重建即恢复（`reconcile` 比对容器的
+   `.Config.User` 与监听配置）。
 
-5. 只走统一网关的应用需要把 `os_min_version` 提到支持统一网关的系统版本（cf-dns-select 取 1.2.1200）。
+5. **数据目录归应用包用户**：`install_init` / `upgrade_init` 先 `mkdir -p "${TRIM_PKGVAR}/data"`
+   （挂载一个不存在的目录时 Docker 会把它建成 root 所有）；安装、升级、改设置、启动前都检查应用包
+   用户对目录及其中的文件可读写。旧版本若以别的 uid 运行过（镜像默认的 uid 1000 在飞牛上是 admin
+   用户，不是包用户），旧数据就不归包用户——包用户自己无权 chown，用应用镜像起一个一次性容器修正
+   （root、`--network none`、只执行 chown、完成即销毁）；修不了就如实失败，把原因和 `chown` 命令写进
+   `TRIM_TEMP_LOGFILE`。
 
-应用自身的登录鉴权照常保留：网关只校验飞牛登录态，不负责业务权限。
+6. 只走统一网关的应用需要把 `os_min_version` 提到支持统一网关的系统版本（cf-dns-select 取 1.2.1200）。
+
+应用自身的登录鉴权照常保留：网关只校验飞牛登录态，不负责业务权限。应用包若带固定的初始密码，
+把它写在 manifest 应用简介里，并保证随包 `env/app.env`、生命周期脚本、应用简介三处一致（CI 可核对）。
+
+> 0.4.0 曾用「入口容器 + 回环端口」的做法（单独的 `fnos-launcher` 反向代理监听 socket、应用本体监听
+> `127.0.0.1:端口`）。能用，但多一个容器、多一个程序，应用本体仍在监听端口；改成应用直接监听 socket
+> 后这些都不需要了。需要保留独立端口的通用镜像，把 socket / 前缀能力做成环境变量开启即可，通用部署不受影响。
 
 #### 方案 B：端口服务（需要独立端口访问时）
 
@@ -160,11 +181,11 @@ services: ...
 ### 镜像：监听参数别硬编码
 
 `CMD []` + 程序内 flag 默认值 + 环境变量覆盖（未显式传 flag 时读 env），
-否则向导端口永远不生效。健康检查端口也要跟随 env 解析：
+否则向导端口永远不生效。健康检查最好由程序自己按监听地址探测（一个子命令，TCP 与 Unix socket
+都按同一个 `DSA_LISTEN` 解析），不要在 `HEALTHCHECK` 里拼端口：
 
 ```dockerfile
-HEALTHCHECK --interval=60s --timeout=5s --start-period=10s \
-    CMD port="${LISTEN##*:}"; wget -qO- "http://127.0.0.1:${port:-8080}/api/health" >/dev/null 2>&1 || exit 1
+HEALTHCHECK --interval=60s --timeout=8s --start-period=10s CMD ["myapp", "-healthcheck"]
 ```
 
 ### 生命周期脚本要点
@@ -172,7 +193,9 @@ HEALTHCHECK --interval=60s --timeout=5s --start-period=10s \
 - `cmd/main`：`start`（幂等）、`stop`、`status`（运行 0 / 未运行 3 / 未知 1）。
 - **主副本 + 随包副本双写**：主副本 `${TRIM_PKGETC}/`（升级保留、600 权限）、
   compose 引用的 `${TRIM_APPDEST}/docker/...`（随包携带默认值，安装后必然存在）。
-  `start` 时同步 + 比对运行中容器的 env / 入口容器运行用户，不一致就 `docker compose up -d`（自动纠正）。
+  `start` 时同步 + 比对运行中容器的 env / 运行用户，不一致就 `docker compose up -d`（自动纠正）。
+- **生命周期脚本各带一份相同的公共块**（脚本安装后不在同一目录，不能 source 公共库）：用生成脚本
+  拼出「公共块 + 各脚本专属部分」，CI 核对四个脚本里的公共块逐字一致，避免改一处漏三处。
 - **install_callback / config_callback 必须无条件用向导值重写配置**（不能带
   `[ ! -f ]` 守卫）——应用中心可能在回调前就用随包默认值拉起过容器并生成默认主副本。
 - 写配置后让容器重建：`docker compose up -d --remove-orphans`（配置变化时 Compose 自动重建；
@@ -243,12 +266,26 @@ HEALTHCHECK --interval=60s --timeout=5s --start-period=10s \
 | 9 | 设置了登录密码却登录不上 | 密码含空格 / `#` / `$` / 引号，`env_file` 不加引号时被 Compose 改写 | 写成字面量；无法表示的值在向导提交时拒绝 |
 | 10 | 审核指出「暴露了公网 IPv6 的端口」 | `ports` 未限定宿主机地址，Docker 同时监听 IPv6 | 写 `0.0.0.0:端口:容器端口`，只监听 IPv4 |
 | 11 | 审核要求论证自建 Docker 网桥的必要性 | 服务未指定网络，Compose 为项目自建网桥 | 全部 host 网络，或接入 `trim-default`（external） |
-| 12 | 统一网关入口容器反复重启、socket 建不出来 | 以镜像默认 uid 运行，无权在应用目录创建文件 | 以包用户身份运行（`TRIM_UID` / `TRIM_GID`，回退 `.env` 的 `PUID` / `PGID`） |
-| 13 | 经网关打开页面白屏 / 接口 404 | 官方网关保留前缀转发，页面与接口用的却是根路径 | 入口反向代理去前缀，并把 HTML / JS / `Location` 改回带前缀 |
-| 14 | 本应用的登录令牌被同主机其他应用收到 | 统一网关下所有应用同源，Cookie `Path=/` | 入口把 Cookie 的 Path 收窄到应用前缀 |
+| 12 | 容器反复重启、socket 建不出来 | 以镜像默认 uid 运行，无权在应用目录创建文件 | 以包用户身份运行（`.env` 的 `PUID` / `PGID` 由脚本按 `TRIM_UID` / `TRIM_GID` 写入） |
+| 13 | 经网关打开页面白屏 / 接口 404 | 官方网关保留前缀转发，页面与接口用的却是根路径 | 应用去前缀，并把 HTML / JS / `Location` 改回带前缀 |
+| 14 | 本应用的登录令牌被同主机其他应用收到 | 统一网关下所有应用同源，Cookie `Path=/` | 把 Cookie 的 Path 收窄到应用前缀 |
 | 15 | 升级后新容器创建失败：容器名已被占用 | 旧容器建在已删除的服务下，Compose 当作孤儿保留，新服务同名 | 升级回调清理不属于当前服务的同名容器；compose up 带 `--remove-orphans` |
 | 16 | Release 步骤报 `TarFile is closed` | 产物校验脚本在 `with tarfile.open(...)` 块外读取内层归档 | 在块内把要用的成员读出来，或把断言写进块内 |
 | 17 | 装出来的包里更新日志只剩半句 | manifest 的值里写了 `#`，官方 fnpack 把它当注释起点，其后的内容打包时丢失（`fpksb` 自己的解析不受影响，两个打包器的产物对比发现不了） | 值里不要出现 `#`，改用文字描述；`fpksb check` 会报错，CI 产物校验比对包内 manifest 与源码 |
+| 18 | 容器启动报 `设置 socket 权限失败: chmod …: invalid argument` | 共享目录类文件系统（Docker Desktop 的 virtiofs 等）不允许修改 socket 的权限 | 创建时就用 umask（`0111`）让 socket 以 0666 诞生，`chmod` 只作补救；本机用真实容器跑一遍能提前发现 |
+| 19 | HEAD 的 `Content-Length` 与 GET 对不上 | 改写改变了正文长度，而 `http.FileServer` 对 HEAD 不输出正文，无从改写 | HEAD 按 GET 执行，算出长度后只输出响应头 |
+| 20 | 日志乱码，或 `set -u` 下报 `unbound variable` | `"$var（…"`：旧版 bash 在 UTF-8 环境会把变量名的边界切进多字节字符 | 变量后面紧跟中文 / 全角标点时写 `${var}`；`fpksb check` 会警告 |
+| 21 | 升级后读不了旧配置，或数据目录写不进 | 旧版容器以镜像默认的 uid 1000 运行；飞牛的 admin 就是 uid 1000，包用户是另一个 uid，旧数据不归包用户 | 脚本尽早创建数据目录；检测到不可读写时用一次性 chown 容器修正；修不了就如实失败并给出命令 |
+| 22 | 四个脚本各改一处后行为不一致 | 脚本各自独立执行，不能 source 公共库 | 公共块由生成脚本拼出，CI 核对逐字一致 |
+| 23 | 入口对所有用户可见，却带着公开的固定初始密码 | 网关只校验登录状态，不区分管理员；`allUsers: true` 时所有用户都看得到入口 | 仅管理员使用的应用用 `allUsers: false` + `control.accessPerm: "readonly"` |
+| 24 | 登录框提示「查阅容器日志获取密码」，与平台约定的初始密码矛盾 | 提示文字写死在前端里 | 做成可配置（如 `DSA_LOGIN_HINT` 注入到页面），平台包里写明初始密码 |
+| 25 | fnpack 报 `Invalid version "x.y.z-beta"` | 版本后缀只接受纯数字的修订号（`x.y.z-r`） | 预发布版用更小的版本号；`fpksb check` 已对不合规的版本号报错 |
+
+## manifest.version 只能是 x.y.z 或 x.y.z-修订号（纯数字）
+
+官方 fnpack 1.3.4 实测拒绝 `0.4.2` 这类后缀：`Invalid version ... Expected format: x.y.z[-r], where x, y, z,
+and r are integers`。文档示例里的 `2.1.3-beta` 只是写法示意，工具并不接受。预发布版用更小的版本号
+（如正式版 0.4.2 之前先发 0.4.1），这样之后升到正式版在数字上也是升级；`fpksb check` 对不合规的版本号直接报错。
 
 ## manifest 的值里不能出现 `#`
 
@@ -271,11 +308,13 @@ id <包用户名>                                  # 应含 docker 组
 docker compose ls -a                            # 项目名必须一致
 cat /vol2/@appcenter/<app>/docker/env/app.env   # env 文件内容（密码应为字面量写法）
 docker inspect <容器名> --format '{{range .Config.Env}}{{println .}}{{end}}'
-ss -lntp                                        # 对外端口只能出现 IPv4 地址；统一网关方案下没有对外端口
+ss -lntp                                        # 对外端口只能出现 IPv4 地址；纯 socket 方案下本应用没有任何监听端口
 docker network ls                               # 不应出现本项目的自建网桥
-# 统一网关入口：
-ls -l /var/apps/<app>/target/app.sock           # socket 已创建
-docker inspect <入口容器名> --format '{{.Config.User}}'   # 应为包用户的 uid:gid
+# 纯 socket（统一网关入口）：
+ls -l /var/apps/<app>/target/app.sock           # socket 已创建，权限 666
+docker inspect <容器名> --format '{{.Config.User}}'        # 应为包用户的 uid:gid
+docker inspect <容器名> --format '{{len .HostConfig.PortBindings}}'   # 0
+ls -ln /var/apps/<app>/var/data                 # 数据目录应归包用户（uid 同上）
 curl --unix-socket /var/apps/<app>/target/app.sock http://gateway/app/<app>/api/health
 ```
 

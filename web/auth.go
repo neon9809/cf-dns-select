@@ -211,18 +211,18 @@ func (l *loginLimiter) reset(ip string) {
 	delete(l.fails, ip)
 }
 
-// cidrList 来源 CIDR 白名单。
-type cidrList struct {
+// CIDRList 来源 CIDR 白名单。
+type CIDRList struct {
 	nets []*net.IPNet
 }
 
 // ParseCIDRs 解析逗号分隔的 CIDR 列表；为空时返回错误（必须显式配置）。
-func ParseCIDRs(s string) (*cidrList, error) {
+func ParseCIDRs(s string) (*CIDRList, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return nil, fmt.Errorf("必须通过环境变量 DSA_ALLOWED_CIDRS 显式配置允许访问 Dashboard 的来源网段（例如 192.168.0.0/23）")
 	}
-	cl := &cidrList{}
+	cl := &CIDRList{}
 	for _, part := range strings.Split(s, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
@@ -251,7 +251,7 @@ func ParseCIDRs(s string) (*cidrList, error) {
 }
 
 // contains 检查 IP 是否在白名单内。
-func (cl *cidrList) contains(ipStr string) bool {
+func (cl *CIDRList) contains(ipStr string) bool {
 	ip, _, err := net.SplitHostPort(ipStr)
 	if err != nil {
 		ip = ipStr

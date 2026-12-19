@@ -1,26 +1,35 @@
 #!/bin/bash
 # 升级完成后执行：包内 target/docker/ 下的 .env 与 env/app.env 已被新包默认值覆盖，
 # 这里把用户配置主副本重新同步过去，并把旧版本的主副本整理成当前格式：
-#   - 0.3.x 的 deploy.conf 含 NET_MODE（host / 端口映射二选一）。现已不区分：
-#     Dashboard 只监听本机 IPv4 回环、经飞牛统一网关访问，只保留内部端口；
-#   - 0.3.x 的 app.env 含 DSA_LISTEN / DSA_ALLOWED_CIDRS，现由 docker-compose.yaml 固定，不再下发；
+#   - 只保留时区与密码两行；没有密码行的（0.4.0 及更早版本未设密码时每次启动生成随机密码）补上初始密码；
 #   - 0.3.x 的 DSA_PASSWORD 不加引号，含 $ # 引号等字符时会被 Compose 改写导致登录不上，
-#     现转成字面量写法（应用实际收到的密码不变）。
+#     现转成字面量写法（应用实际收到的密码不变）；
+#   - 0.3.x～0.4.0 的 deploy.conf（内部端口）与 app.env 里的 DSA_LISTEN / DSA_ALLOWED_CIDRS 已不再使用。
 # 兼容 v1.0.0：若运行参数主副本不存在，则从旧的 ${TRIM_PKGVAR}/env/app.env 迁移。
 #
-# 容器由应用中心在升级后重新拉起；新编排与应用本体、网关入口两个容器对应。
+# 另外：0.4.0 及更早的容器以镜像内置的 uid 1000 运行，数据目录可能不属于应用包用户；新版本起容器以
+# 应用包用户的身份运行，这里确认数据目录可读写，必要时修正属主。最后清理不属于当前编排的旧容器。
 
 set -e
 
-MASTER_ENV="${TRIM_PKGETC}/app.env"
-MASTER_DEPLOY="${TRIM_PKGETC}/deploy.conf"
-TARGET_ENV="${TRIM_APPDEST}/docker/env/app.env"
-TARGET_DOTENV="${TRIM_APPDEST}/docker/.env"
-OLD_ENV="${TRIM_PKGVAR}/env/app.env"
 CONTAINER="cf-dns-select"
+CONTAINER_GATEWAY="cf-dns-select-gateway"            # 0.4.x 的统一网关入口容器（现已并入应用本体）
+MASTER_ENV="${TRIM_PKGETC}/app.env"                  # 运行参数主副本（时区 / 密码，升级保留）
+LEGACY_DEPLOY="${TRIM_PKGETC}/deploy.conf"           # 0.3.x～0.4.0 的内部端口主副本（已不再使用）
+TARGET_ENV="${TRIM_APPDEST}/docker/env/app.env"      # compose env_file（随包携带）
+TARGET_DOTENV="${TRIM_APPDEST}/docker/.env"          # compose 插值变量（随包携带）
+DATA_DIR="${TRIM_PKGVAR}/data"                       # 业务数据目录（挂载为容器的 /app/data）
+OLD_ENV="${TRIM_PKGVAR}/env/app.env"                 # v1.0.0 旧位置（迁移用）
 
-DEFAULT_PORT="8080"
+WANT_LISTEN="unix:/app/target/app.sock"              # 与 docker-compose.yaml 一致
+WANT_BASE_PATH="/app/cf-dns-select"
+
 DEFAULT_TZ="Asia/Shanghai"
+INITIAL_PASSWORD='wwwwwwww'                          # 飞牛应用包的初始登录密码（写在 manifest 应用简介里）
+
+# 容器以应用包用户的身份运行：优先用飞牛给出的 TRIM_UID / TRIM_GID，取不到时按当前用户（即包用户）
+app_uid() { printf '%s\n' "${TRIM_UID:-$(id -u)}"; }
+app_gid() { printf '%s\n' "${TRIM_GID:-$(id -g)}"; }
 
 # ---- 登录密码在 env 文件中的写法（各生命周期脚本各存一份，保持一致） -----------------
 # Compose 解析 env_file 时，不带引号的值会去掉首尾空白与成对引号、截掉 " #" 起的注释、展开 $ 变量，
@@ -74,61 +83,135 @@ normalize_password_line() {   # $1 = 主副本里的 DSA_PASSWORD=… 行；输�
     fi
 }
 
-is_port() {
-    case "$1" in ''|*[!0-9]*) return 1 ;; esac
-    [ "$1" -ge 100 ] && [ "$1" -le 65535 ]
+# 注意：变量后面紧跟中文或全角标点时一律写成 ${var}——旧版 bash 在 C 语言环境下会把
+# 「$var＋多字节字符」的边界切错，日志出现乱码（本机模拟时实际遇到过）。
+fail() {   # 把原因写进应用中心展示的日志，以失败退出
+    printf '%s\n' "$@" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
+    exit 1
 }
 
-mkdir -p "$(dirname "$MASTER_ENV")" "$(dirname "$MASTER_DEPLOY")"
+# ---- 运行参数主副本：只有时区与密码两行，密码行始终存在（未设置过密码即为初始密码） ----
 
+env_source() {   # 读取旧值的位置：主副本优先，没有时看 v1.0.0 的旧位置
+    if [ -f "$MASTER_ENV" ]; then printf '%s\n' "$MASTER_ENV"; else printf '%s\n' "$OLD_ENV"; fi
+}
+
+saved_tz_line() {   # 已保存的时区行；没有或取值非法时输出默认值
+    local line
+    line="$(grep -E '^TZ=' "$(env_source)" 2>/dev/null | tail -1 || true)"
+    case "${line#TZ=}" in
+        ''|*[!A-Za-z0-9_+\-/]*) echo "TZ=$DEFAULT_TZ" ;;
+        *)                      printf '%s\n' "$line" ;;
+    esac
+}
+
+saved_password_line() {   # 已保存的密码行（整理成字面量写法）；没有时输出初始密码
+    local line
+    line="$(grep -E '^DSA_PASSWORD=' "$(env_source)" 2>/dev/null | tail -1 || true)"
+    [ -n "$line" ] && line="$(normalize_password_line "$line")"
+    [ -n "$line" ] || line="$(password_env_line "$INITIAL_PASSWORD")"
+    printf '%s\n' "$line"
+}
+
+write_master_env() {   # $1 = TZ=… 行；$2 = DSA_PASSWORD=… 行
+    {
+        echo "$1"
+        echo "$2"
+    } > "$MASTER_ENV.tmp" || return 1
+    chmod 600 "$MASTER_ENV.tmp"
+    mv "$MASTER_ENV.tmp" "$MASTER_ENV"
+}
+
+sync_to_target() {   # 把主副本同步到 compose 引用的包内文件
+    if [ -f "$MASTER_ENV" ] && [ -d "$(dirname "$TARGET_ENV")" ]; then
+        cp "$MASTER_ENV" "$TARGET_ENV"
+        chmod 600 "$TARGET_ENV"
+    fi
+    if [ -d "$(dirname "$TARGET_DOTENV")" ]; then
+        {
+            echo "# 由生命周期脚本同步；说明见随包注释与 SUBMISSION.md"
+            echo "PUID=$(app_uid)"
+            echo "PGID=$(app_gid)"
+        } > "$TARGET_DOTENV"
+        chmod 644 "$TARGET_DOTENV"
+    fi
+}
+
+# ---- 数据目录：容器以应用包用户的身份运行，数据目录必须归它读写 ------------------------
+# 目录不存在时由包用户创建。已存在但包用户无权读写时（0.4.0 及更早的容器以镜像内置的 uid 1000 运行，
+# 或目录由 Docker 代为创建、属主是 root）需要改属主；包用户自己无权 chown，用应用镜像起一个一次性
+# 容器来做（root 身份、不联网、只执行 chown，完成即销毁）。改不成时把原因和手动修正命令交给用户。
+data_dir_accessible() {
+    [ -d "$DATA_DIR" ] && [ -r "$DATA_DIR" ] && [ -w "$DATA_DIR" ] && [ -x "$DATA_DIR" ] || return 1
+    local f
+    for f in "$DATA_DIR"/* "$DATA_DIR"/.[!.]*; do
+        [ -e "$f" ] || continue
+        [ -r "$f" ] && [ -w "$f" ] || return 1
+    done
+    return 0
+}
+
+ensure_data_dir() {   # 成功时无输出并返回 0；失败时输出给用户看的原因并返回 1
+    local uid gid image
+    mkdir -p "$DATA_DIR" 2>/dev/null || true
+    data_dir_accessible && return 0
+
+    uid="$(app_uid)"
+    gid="$(app_gid)"
+    if [ "$(id -u)" -eq 0 ]; then
+        chown -R "$uid:$gid" "$DATA_DIR" 2>/dev/null || true
+    else
+        image="$(sed -n 's/^[[:space:]]*image:[[:space:]]*//p' "${TRIM_APPDEST}/docker/docker-compose.yaml" 2>/dev/null | head -1)"
+        if [ -n "$image" ]; then
+            docker run --rm --network none --user 0:0 --entrypoint /bin/chown \
+                -v "$DATA_DIR:/d" "$image" -R "$uid:$gid" /d >/dev/null 2>&1 || true
+        fi
+    fi
+    data_dir_accessible && return 0
+
+    echo "cf-dns-select 无法读写数据目录：$DATA_DIR"
+    echo "其中的目录或文件属于其他用户，应用包用户（uid=${uid} gid=${gid}）无权访问，自动修正属主也没有成功。"
+    echo "请在 SSH 中执行下面的命令修正，然后到应用中心重新启动本应用："
+    echo "  sudo chown -R $uid:$gid $DATA_DIR"
+    return 1
+}
+
+compose_up() {   # 输出追加到应用中心展示的日志
+    local log="${TRIM_TEMP_LOGFILE:-/dev/null}"
+    if ! (cd "${TRIM_APPDEST}/docker" && docker compose up -d --remove-orphans) >>"$log" 2>&1; then
+        echo "docker compose up 失败（见上方输出）" >>"$log"
+        return 1
+    fi
+}
+
+remove_legacy_containers() {
+    # 0.3.x 端口映射模式下，应用容器建在 cf-dns-select-bridge 服务下；0.4.x 另有一个统一网关入口容器。
+    # 两者都不在当前编排里，新容器要用的名字又与前者相同——不清理的话新容器会因重名创建失败。
+    local old_svc log="${TRIM_TEMP_LOGFILE:-/dev/null}"
+    old_svc="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$CONTAINER" 2>/dev/null || true)"
+    if [ -n "$old_svc" ] && [ "$old_svc" != "cf-dns-select" ]; then
+        docker rm -f "$CONTAINER" >>"$log" 2>&1 || true
+    fi
+    if docker inspect "$CONTAINER_GATEWAY" >/dev/null 2>&1; then
+        docker rm -f "$CONTAINER_GATEWAY" >>"$log" 2>&1 || true
+    fi
+    return 0
+}
+
+mkdir -p "$(dirname "$MASTER_ENV")"
 if [ ! -f "$MASTER_ENV" ] && [ -f "$OLD_ENV" ]; then
     cp "$OLD_ENV" "$MASTER_ENV"
     chmod 600 "$MASTER_ENV"
 fi
+rm -f "$LEGACY_DEPLOY"
 
-# ---- 端口：deploy.conf 的 BIND_PORT → 旧版 app.env 的 DSA_LISTEN 端口 → 默认值
-PORT="$(grep -E '^BIND_PORT=' "$MASTER_DEPLOY" 2>/dev/null | tail -1 | cut -d= -f2-)"
-if ! is_port "$PORT"; then
-    PORT="$(grep -E '^DSA_LISTEN=' "$MASTER_ENV" 2>/dev/null | tail -1 | sed -E 's/^DSA_LISTEN=.*://' | grep -E '^[0-9]+$' || true)"
-fi
-if ! is_port "$PORT"; then
-    PORT="$DEFAULT_PORT"
-fi
-printf 'BIND_PORT=%s\n' "$PORT" > "$MASTER_DEPLOY"
-chmod 600 "$MASTER_DEPLOY"
+# ---- 运行参数整理成当前格式（时区 + 密码），并同步到 compose 引用路径
+write_master_env "$(saved_tz_line)" "$(saved_password_line)"
+sync_to_target
 
-# ---- 运行参数：只保留时区与密码，其余（旧版的监听地址、来源网段）不再下发
-TZ_LINE="$(grep -E '^TZ=' "$MASTER_ENV" 2>/dev/null | tail -1 || true)"
-PW_LINE="$(grep -E '^DSA_PASSWORD=' "$MASTER_ENV" 2>/dev/null | tail -1 || true)"
-[ -n "$PW_LINE" ] && PW_LINE="$(normalize_password_line "$PW_LINE")"
-{
-    echo "${TZ_LINE:-TZ=$DEFAULT_TZ}"
-    [ -n "$PW_LINE" ] && echo "$PW_LINE"
-    true
-} > "$MASTER_ENV.tmp"
-chmod 600 "$MASTER_ENV.tmp"
-mv "$MASTER_ENV.tmp" "$MASTER_ENV"
+# ---- 数据目录：改不成也不中止升级，原因留在日志里；启动脚本会再次检查并如实上报
+DATA_MSG="$(ensure_data_dir)" || printf '%s\n' "$DATA_MSG" >>"${TRIM_TEMP_LOGFILE:-/dev/null}"
 
-# ---- 同步到 compose 引用路径（PUID / PGID：网关入口容器以包用户身份运行）
-PUID="${TRIM_UID:-$(id -u)}"
-PGID="${TRIM_GID:-$(id -g)}"
-mkdir -p "$(dirname "$TARGET_ENV")" "$(dirname "$TARGET_DOTENV")"
-cp "$MASTER_ENV" "$TARGET_ENV"
-chmod 600 "$TARGET_ENV"
-{
-    echo "# 由生命周期脚本同步；说明见随包注释与 SUBMISSION.md"
-    echo "BIND_PORT=$PORT"
-    echo "PUID=$PUID"
-    echo "PGID=$PGID"
-} > "$TARGET_DOTENV"
-chmod 644 "$TARGET_DOTENV"
-
-# ---- 清理不属于当前编排的旧容器
-# 0.3.x 的端口映射模式下，应用容器建在 cf-dns-select-bridge 服务下。新编排里已没有这个服务，Compose 会把它
-# 当作孤儿原样保留，而新服务要用的容器名同样是 cf-dns-select —— 不清理的话新容器会因重名创建失败。
-OLD_SVC="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$CONTAINER" 2>/dev/null || true)"
-if [ -n "$OLD_SVC" ] && [ "$OLD_SVC" != "cf-dns-select" ]; then
-    docker rm -f "$CONTAINER" >>"${TRIM_TEMP_LOGFILE:-/dev/null}" 2>&1 || true
-fi
+remove_legacy_containers
 
 exit 0

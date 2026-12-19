@@ -1,21 +1,29 @@
 #!/bin/bash
 # fnOS 生命周期脚本：start / stop / status。
 # Docker 栈由应用中心根据 config/resource 中的 docker-project 声明启动和停止；
-# 本脚本负责保证部署/运行参数文件就位、纠正与当前配置不一致的容器，并如实上报状态。
+# 本脚本负责保证运行参数文件就位、确认数据目录可用、纠正与当前配置不一致的容器，并如实上报状态。
 #
-# 编排里有两个容器：应用本体 cf-dns-select 与统一网关入口 cf-dns-select-gateway。
-# 运行状态以应用本体为准。
+# 编排里只有一个容器 cf-dns-select：应用本体直接监听应用目录下的 app.sock（统一网关入口），
+# 不监听任何端口。运行状态以它为准。
 
 CONTAINER="cf-dns-select"
-CONTAINER_GATEWAY="cf-dns-select-gateway"
-TARGET_ENV="${TRIM_APPDEST}/docker/env/app.env"    # compose env_file（随包携带）
-TARGET_DOTENV="${TRIM_APPDEST}/docker/.env"        # compose 插值变量（随包携带）
-MASTER_ENV="${TRIM_PKGETC}/app.env"                # 运行参数主副本（时区 / 密码，升级保留）
-MASTER_DEPLOY="${TRIM_PKGETC}/deploy.conf"         # 部署参数主副本（内部端口，升级保留）
-OLD_ENV="${TRIM_PKGVAR}/env/app.env"               # v1.0.0 旧位置（迁移用）
+CONTAINER_GATEWAY="cf-dns-select-gateway"            # 0.4.x 的统一网关入口容器（现已并入应用本体）
+MASTER_ENV="${TRIM_PKGETC}/app.env"                  # 运行参数主副本（时区 / 密码，升级保留）
+LEGACY_DEPLOY="${TRIM_PKGETC}/deploy.conf"           # 0.3.x～0.4.0 的内部端口主副本（已不再使用）
+TARGET_ENV="${TRIM_APPDEST}/docker/env/app.env"      # compose env_file（随包携带）
+TARGET_DOTENV="${TRIM_APPDEST}/docker/.env"          # compose 插值变量（随包携带）
+DATA_DIR="${TRIM_PKGVAR}/data"                       # 业务数据目录（挂载为容器的 /app/data）
+OLD_ENV="${TRIM_PKGVAR}/env/app.env"                 # v1.0.0 旧位置（迁移用）
 
-DEFAULT_PORT="8080"
+WANT_LISTEN="unix:/app/target/app.sock"              # 与 docker-compose.yaml 一致
+WANT_BASE_PATH="/app/cf-dns-select"
+
 DEFAULT_TZ="Asia/Shanghai"
+INITIAL_PASSWORD='wwwwwwww'                          # 飞牛应用包的初始登录密码（写在 manifest 应用简介里）
+
+# 容器以应用包用户的身份运行：优先用飞牛给出的 TRIM_UID / TRIM_GID，取不到时按当前用户（即包用户）
+app_uid() { printf '%s\n' "${TRIM_UID:-$(id -u)}"; }
+app_gid() { printf '%s\n' "${TRIM_GID:-$(id -g)}"; }
 
 # ---- 登录密码在 env 文件中的写法（各生命周期脚本各存一份，保持一致） -----------------
 # Compose 解析 env_file 时，不带引号的值会去掉首尾空白与成对引号、截掉 " #" 起的注释、展开 $ 变量，
@@ -69,77 +77,154 @@ normalize_password_line() {   # $1 = 主副本里的 DSA_PASSWORD=… 行；输�
     fi
 }
 
-is_port() {
-    case "$1" in ''|*[!0-9]*) return 1 ;; esac
-    [ "$1" -ge 100 ] && [ "$1" -le 65535 ]
+# 注意：变量后面紧跟中文或全角标点时一律写成 ${var}——旧版 bash 在 C 语言环境下会把
+# 「$var＋多字节字符」的边界切错，日志出现乱码（本机模拟时实际遇到过）。
+fail() {   # 把原因写进应用中心展示的日志，以失败退出
+    printf '%s\n' "$@" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
+    exit 1
 }
 
-ensure_masters() {
-    mkdir -p "$(dirname "$MASTER_DEPLOY")" "$(dirname "$MASTER_ENV")"
-    # 部署主副本：内部端口
-    if [ ! -f "$MASTER_DEPLOY" ]; then
-        PORT="${wizard_port:-$DEFAULT_PORT}"
-        is_port "$PORT" || PORT="$DEFAULT_PORT"
-        printf 'BIND_PORT=%s\n' "$PORT" > "$MASTER_DEPLOY"
-        chmod 600 "$MASTER_DEPLOY"
-    fi
-    # 运行参数主副本：优先从 v1.0.0 旧位置迁移（只取时区与密码），其次用向导值，最后写默认值
-    if [ ! -f "$MASTER_ENV" ]; then
-        SRC="$OLD_ENV"
-        TZ_LINE="$(grep -E '^TZ=' "$SRC" 2>/dev/null | tail -1 || true)"
-        PW_LINE="$(grep -E '^DSA_PASSWORD=' "$SRC" 2>/dev/null | tail -1 || true)"
-        [ -n "$PW_LINE" ] && PW_LINE="$(normalize_password_line "$PW_LINE")"
-        APP_TZ="${wizard_tz:-$DEFAULT_TZ}"
-        case "$APP_TZ" in *[!A-Za-z0-9_+\-/]*) APP_TZ="$DEFAULT_TZ" ;; esac
-        if [ -n "${wizard_password:-}" ] && [ -z "$(password_issue "$wizard_password")" ]; then
-            PW_LINE="$(password_env_line "$wizard_password")"
-        fi
-        {
-            echo "${TZ_LINE:-TZ=$APP_TZ}"
-            [ -n "$PW_LINE" ] && echo "$PW_LINE"
-            true
-        } > "$MASTER_ENV"
-        chmod 600 "$MASTER_ENV"
-    fi
+# ---- 运行参数主副本：只有时区与密码两行，密码行始终存在（未设置过密码即为初始密码） ----
+
+env_source() {   # 读取旧值的位置：主副本优先，没有时看 v1.0.0 的旧位置
+    if [ -f "$MASTER_ENV" ]; then printf '%s\n' "$MASTER_ENV"; else printf '%s\n' "$OLD_ENV"; fi
 }
 
-sync_to_target() {
-    BIND="$(grep -E '^BIND_PORT=' "$MASTER_DEPLOY" 2>/dev/null | tail -1 | cut -d= -f2-)"
-    is_port "$BIND" || BIND="$DEFAULT_PORT"
+saved_tz_line() {   # 已保存的时区行；没有或取值非法时输出默认值
+    local line
+    line="$(grep -E '^TZ=' "$(env_source)" 2>/dev/null | tail -1 || true)"
+    case "${line#TZ=}" in
+        ''|*[!A-Za-z0-9_+\-/]*) echo "TZ=$DEFAULT_TZ" ;;
+        *)                      printf '%s\n' "$line" ;;
+    esac
+}
 
+saved_password_line() {   # 已保存的密码行（整理成字面量写法）；没有时输出初始密码
+    local line
+    line="$(grep -E '^DSA_PASSWORD=' "$(env_source)" 2>/dev/null | tail -1 || true)"
+    [ -n "$line" ] && line="$(normalize_password_line "$line")"
+    [ -n "$line" ] || line="$(password_env_line "$INITIAL_PASSWORD")"
+    printf '%s\n' "$line"
+}
+
+write_master_env() {   # $1 = TZ=… 行；$2 = DSA_PASSWORD=… 行
+    {
+        echo "$1"
+        echo "$2"
+    } > "$MASTER_ENV.tmp" || return 1
+    chmod 600 "$MASTER_ENV.tmp"
+    mv "$MASTER_ENV.tmp" "$MASTER_ENV"
+}
+
+sync_to_target() {   # 把主副本同步到 compose 引用的包内文件
     if [ -f "$MASTER_ENV" ] && [ -d "$(dirname "$TARGET_ENV")" ]; then
         cp "$MASTER_ENV" "$TARGET_ENV"
         chmod 600 "$TARGET_ENV"
     fi
     if [ -d "$(dirname "$TARGET_DOTENV")" ]; then
-        # 网关入口容器以应用包用户的身份运行；优先用飞牛给出的 TRIM_UID / TRIM_GID
         {
             echo "# 由生命周期脚本同步；说明见随包注释与 SUBMISSION.md"
-            echo "BIND_PORT=$BIND"
-            echo "PUID=${TRIM_UID:-$(id -u)}"
-            echo "PGID=${TRIM_GID:-$(id -g)}"
+            echo "PUID=$(app_uid)"
+            echo "PGID=$(app_gid)"
         } > "$TARGET_DOTENV"
         chmod 644 "$TARGET_DOTENV"
     fi
 }
 
-# 若运行中的容器与当前配置不一致（如安装流程先用随包默认的 8080 拉起、旧版本升级后容器仍在、
-# 或应用设置改了端口但容器重建失败），则以同步后的最新参数重建；无变化时为 no-op，
-# 应用中心随后的启动流程幂等。
-reconcile_config() {
-    BIND="$(grep -E '^BIND_PORT=' "$MASTER_DEPLOY" 2>/dev/null | tail -1 | cut -d= -f2-)"
-    is_port "$BIND" || BIND="$DEFAULT_PORT"
-    WANT_LISTEN="127.0.0.1:$BIND"
-    WANT_USER="$(sed -n 's/^PUID=//p' "$TARGET_DOTENV" 2>/dev/null | head -1):$(sed -n 's/^PGID=//p' "$TARGET_DOTENV" 2>/dev/null | head -1)"
+# ---- 数据目录：容器以应用包用户的身份运行，数据目录必须归它读写 ------------------------
+# 目录不存在时由包用户创建。已存在但包用户无权读写时（0.4.0 及更早的容器以镜像内置的 uid 1000 运行，
+# 或目录由 Docker 代为创建、属主是 root）需要改属主；包用户自己无权 chown，用应用镜像起一个一次性
+# 容器来做（root 身份、不联网、只执行 chown，完成即销毁）。改不成时把原因和手动修正命令交给用户。
+data_dir_accessible() {
+    [ -d "$DATA_DIR" ] && [ -r "$DATA_DIR" ] && [ -w "$DATA_DIR" ] && [ -x "$DATA_DIR" ] || return 1
+    local f
+    for f in "$DATA_DIR"/* "$DATA_DIR"/.[!.]*; do
+        [ -e "$f" ] || continue
+        [ -r "$f" ] && [ -w "$f" ] || return 1
+    done
+    return 0
+}
 
-    cur_listen="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER" 2>/dev/null | sed -n 's/^DSA_LISTEN=//p' | head -1)"
-    cur_user="$(docker inspect -f '{{.Config.User}}' "$CONTAINER_GATEWAY" 2>/dev/null)"
-    if [ "$cur_listen" != "$WANT_LISTEN" ] || [ "$cur_user" != "$WANT_USER" ]; then
-        LOG="${TRIM_TEMP_LOGFILE:-/dev/null}"
-        if ! (cd "${TRIM_APPDEST}/docker" && docker compose up -d --remove-orphans) >>"$LOG" 2>&1; then
-            echo "reconcile_config: docker compose up 失败（见上方输出）" >>"$LOG"
+ensure_data_dir() {   # 成功时无输出并返回 0；失败时输出给用户看的原因并返回 1
+    local uid gid image
+    mkdir -p "$DATA_DIR" 2>/dev/null || true
+    data_dir_accessible && return 0
+
+    uid="$(app_uid)"
+    gid="$(app_gid)"
+    if [ "$(id -u)" -eq 0 ]; then
+        chown -R "$uid:$gid" "$DATA_DIR" 2>/dev/null || true
+    else
+        image="$(sed -n 's/^[[:space:]]*image:[[:space:]]*//p' "${TRIM_APPDEST}/docker/docker-compose.yaml" 2>/dev/null | head -1)"
+        if [ -n "$image" ]; then
+            docker run --rm --network none --user 0:0 --entrypoint /bin/chown \
+                -v "$DATA_DIR:/d" "$image" -R "$uid:$gid" /d >/dev/null 2>&1 || true
         fi
     fi
+    data_dir_accessible && return 0
+
+    echo "cf-dns-select 无法读写数据目录：$DATA_DIR"
+    echo "其中的目录或文件属于其他用户，应用包用户（uid=${uid} gid=${gid}）无权访问，自动修正属主也没有成功。"
+    echo "请在 SSH 中执行下面的命令修正，然后到应用中心重新启动本应用："
+    echo "  sudo chown -R $uid:$gid $DATA_DIR"
+    return 1
+}
+
+compose_up() {   # 输出追加到应用中心展示的日志
+    local log="${TRIM_TEMP_LOGFILE:-/dev/null}"
+    if ! (cd "${TRIM_APPDEST}/docker" && docker compose up -d --remove-orphans) >>"$log" 2>&1; then
+        echo "docker compose up 失败（见上方输出）" >>"$log"
+        return 1
+    fi
+}
+
+remove_legacy_containers() {
+    # 0.3.x 端口映射模式下，应用容器建在 cf-dns-select-bridge 服务下；0.4.x 另有一个统一网关入口容器。
+    # 两者都不在当前编排里，新容器要用的名字又与前者相同——不清理的话新容器会因重名创建失败。
+    local old_svc log="${TRIM_TEMP_LOGFILE:-/dev/null}"
+    old_svc="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$CONTAINER" 2>/dev/null || true)"
+    if [ -n "$old_svc" ] && [ "$old_svc" != "cf-dns-select" ]; then
+        docker rm -f "$CONTAINER" >>"$log" 2>&1 || true
+    fi
+    if docker inspect "$CONTAINER_GATEWAY" >/dev/null 2>&1; then
+        docker rm -f "$CONTAINER_GATEWAY" >>"$log" 2>&1 || true
+    fi
+    return 0
+}
+
+ensure_masters() {
+    mkdir -p "$(dirname "$MASTER_ENV")" 2>/dev/null
+    rm -f "$LEGACY_DEPLOY" 2>/dev/null
+    TZ_LINE="$(saved_tz_line)"
+    PW_LINE="$(saved_password_line)"
+    if [ ! -f "$MASTER_ENV" ]; then
+        # 应用中心可能在安装回调之前就调用 start：这时主副本还不存在，优先采用向导值
+        case "${wizard_tz:-}" in
+            *[!A-Za-z0-9_+\-/]*) ;;                      # 取值非法：沿用已算出的时区
+            ?*)                   TZ_LINE="TZ=$wizard_tz" ;;
+        esac
+        case "${wizard_password:-}" in
+            ?*) [ -z "$(password_issue "$wizard_password")" ] && PW_LINE="$(password_env_line "$wizard_password")" ;;
+        esac
+    fi
+    write_master_env "$TZ_LINE" "$PW_LINE"
+}
+
+# 容器由应用中心负责拉起。这里只处理「容器已存在但与当前配置不一致」的情况（如应用中心在回调前
+# 先用随包默认值拉起了容器、旧版本升级后容器仍在、或应用设置修改后容器重建失败）：以同步后的
+# 最新参数重建；无变化时不动容器，应用中心随后的启动流程幂等。
+reconcile_config() {
+    remove_legacy_containers
+    docker inspect "$CONTAINER" >/dev/null 2>&1 || return 0
+
+    local cur_listen cur_user cur_base
+    cur_listen="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER" 2>/dev/null | sed -n 's/^DSA_LISTEN=//p' | head -1)"
+    cur_user="$(docker inspect -f '{{.Config.User}}' "$CONTAINER" 2>/dev/null)"
+    cur_base="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER" 2>/dev/null | sed -n 's/^DSA_BASE_PATH=//p' | head -1)"
+    if [ "$cur_listen" != "$WANT_LISTEN" ] || [ "$cur_user" != "$(app_uid):$(app_gid)" ] || [ "$cur_base" != "$WANT_BASE_PATH" ]; then
+        compose_up
+    fi
+    return 0
 }
 
 is_running() {
@@ -148,8 +233,18 @@ is_running() {
 
 case "$1" in
 start)
-    ensure_masters
+    ensure_masters || fail "cf-dns-select 无法写入运行参数：$MASTER_ENV" \
+         "该文件应归应用包用户（uid=$(app_uid) gid=$(app_gid)）所有且有写入权限。" \
+         "请在 SSH 中执行下面的命令修正，然后到应用中心重新启动本应用：" \
+         "  sudo chown -R $(app_uid):$(app_gid) ${TRIM_PKGETC}"
     sync_to_target
+    DATA_MSG="$(ensure_data_dir)" || fail "$DATA_MSG"
+    if ! [ -w "$TRIM_APPDEST" ] || ! [ -x "$TRIM_APPDEST" ]; then
+        fail "cf-dns-select 无法在应用目录下创建统一网关所需的 app.sock：$TRIM_APPDEST" \
+             "应用目录应归应用包用户（uid=$(app_uid) gid=$(app_gid)）所有且有写入权限。" \
+             "请在 SSH 中执行下面的命令修正，然后到应用中心重新启动本应用：" \
+             "  sudo chown -R $(app_uid):$(app_gid) $TRIM_APPDEST"
+    fi
     reconcile_config
     exit 0
     ;;

@@ -1,5 +1,9 @@
 #!/bin/bash
+### install_init：尽早由应用包用户创建数据目录。
+# 容器以应用包用户的身份运行（与原生应用一致），数据目录必须归它所有。应用中心随后的
+# docker compose up 会挂载这个目录；这里先建好，避免挂载一个不存在的目录时 Docker 把它
+# 代建为 root 所有。建不了也不阻断安装：安装回调会检查并给出明确的原因。
 
-### install_init（cf-dns-select 沙箱无需额外处理）
+mkdir -p "${TRIM_PKGVAR}/data" 2>/dev/null || true
 
 exit 0

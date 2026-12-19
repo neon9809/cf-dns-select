@@ -118,7 +118,9 @@ async function checkProject(dir, opts = {}) {
       if (Buffer.byteLength(mf.appname) > 32) W('manifest.appname 过长，将影响路径与用户名生成');
     }
     if (!mf.version) E('manifest 缺少 version');
-    else if (!/^\d+\.\d+\.\d+(-[\w.]+)?$/.test(mf.version)) W(`manifest.version 不是语义化版本: ${mf.version}`);
+    else if (!/^\d+\.\d+\.\d+(-\d+)?$/.test(mf.version))
+      // 官方 fnpack 1.3.4 实测：Invalid version "x.y.z-beta". Expected format: x.y.z[-r], where x, y, z, and r are integers
+      E(`manifest.version="${mf.version}" 无法用官方 fnpack 打包：只接受 x.y.z 或 x.y.z-修订号（纯数字），不接受 -beta 之类后缀。预发布版请用更小的版本号（如正式版 0.4.2 之前用 0.4.1）`);
     if (!mf.display_name) E('manifest 缺少 display_name');
     if (!mf.desc) W('manifest 建议填写 desc 应用描述');
     if (!mf.source) W('manifest.source 未设置，第三方应用应使用 thirdparty');
@@ -415,6 +417,8 @@ async function checkProject(dir, opts = {}) {
       if (!tag) E(`镜像 ${img} 缺少版本标签：同一 .fpk 在不同时间安装会得到不同内容，请固定具体版本`);
       else if (/^(latest|stable|main|master)$/i.test(tag))
         E(`镜像 ${img} 使用了可变标签 "${tag}"：请固定为具体版本号（与 manifest.version 一致），便于审核复现与回滚`);
+      else if (tag !== 'digest' && mf.version && tag.replace(/^v/, '') !== mf.version)
+        W(`镜像标签 ${tag} 与 manifest.version=${mf.version} 不一致：应用包版本应对应镜像版本，否则更新说明与实际运行的程序对不上`);
       else N(`镜像已固定版本: ${img}`);
     }
 
@@ -444,15 +448,31 @@ async function checkProject(dir, opts = {}) {
 
     // 统一网关：宿主机网关连接的是 ${TRIM_APPDEST}/<gatewaySocket>。容器里的服务要在该目录下创建
     // socket，必须把整个 ${TRIM_APPDEST} 挂载进容器（不能只挂子目录，socket 就在 target 根下）。
-    const mountsAppdest = /^\s*-\s*\$\{TRIM_APPDEST\}:\S+/m.test(yaml);
+    const appdestMounts = [...yaml.matchAll(/^\s*-\s*\$\{TRIM_APPDEST\}:([^\s#]+)/gm)].map((m) =>
+      m[1].replace(/:(ro|rw|z|Z|cached|delegated|consistent)(,\S*)*$/, '')
+    );
     for (const g of gatewaySockets) {
       if (!g.socket) continue;
-      if (!mountsAppdest)
+      if (appdestMounts.length === 0)
         E(`入口 ${g.id} 走统一网关，但 compose 没有把 \${TRIM_APPDEST} 挂载进容器（网关连接的是应用目录下的 ${g.socket}）`);
       else if (!yaml.includes(g.socket))
         E(`compose 未引用 ${g.socket}：入口 ${g.id} 的网关 socket 应由容器内的服务在该挂载目录下创建`);
       if (g.prefix && !yaml.includes(g.prefix))
         W(`compose 未出现网关前缀 ${g.prefix}：请确认容器内的服务按该前缀处理请求（或做去前缀转发）`);
+    }
+    // 容器内服务监听的 Unix socket 必须落在 ${TRIM_APPDEST} 的挂载目录里：宿主机网关只能连到应用目录下的文件
+    if (gatewaySockets.length) {
+      const sockets = [...yaml.matchAll(/unix:(?:\/\/)?([^\s"'#]+)/g)].map((m) => m[1]);
+      for (const s of sockets) {
+        if (!appdestMounts.some((t) => s.startsWith(`${t.replace(/\/$/, '')}/`)))
+          E(`compose 里的 socket 路径 unix:${s} 不在 \${TRIM_APPDEST} 的挂载目录内：宿主机网关只能连接应用目录（target）下的 socket`);
+      }
+      if (!sockets.some((s) => gatewaySockets.some((g) => g.socket && s.endsWith(`/${g.socket}`))))
+        W(`compose 没有出现监听 unix:<挂载目录>/<gatewaySocket> 的配置：请确认容器内的服务在应用目录下创建网关要连的 socket`);
+      if (!/^\s*ports:/m.test(yaml) && anyHost)
+        N('host 网络且没有 ports 映射：请确认容器内的服务不监听任何 TCP/UDP 端口（经统一网关访问的应用只监听 socket）');
+      if (/\buser:\s*["']?\$\{PUID/.test(yaml))
+        N('容器运行身份取自随包 .env 的 PUID/PGID：生命周期脚本须按飞牛给出的 TRIM_UID/TRIM_GID 同步，容器才能在应用目录下创建 socket');
     }
     // env_file checks: files referenced via ${TRIM_APPDEST} must ship in the package;
     // ${TRIM_PKGVAR} paths may not exist when the stack is first started.
@@ -488,6 +508,17 @@ async function checkProject(dir, opts = {}) {
       const p = path.join(cmdDir, f);
       if (fs.statSync(p).isFile() && /\.(sh|cgi)$/.test(f) && !(fs.statSync(p).mode & 0o111))
         W(`cmd/${f} 无可执行位`);
+    }
+    // 变量后面紧跟中文 / 全角标点时必须写成 ${var}：旧版 bash（3.2）在 UTF-8 环境下会把变量名的边界
+    // 切进多字节字符里，输出乱码（本机模拟飞牛环境时实际遇到过；设备上的新版 bash 不受影响，但没必要冒险）
+    for (const f of fs.readdirSync(cmdDir)) {
+      const p = path.join(cmdDir, f);
+      if (!fs.statSync(p).isFile()) continue;
+      readText(p).split(/\r?\n/).forEach((line, i) => {
+        if (/^\s*#/.test(line)) return; // 注释行不算
+        if (/\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7f]/.test(line))
+          W(`cmd/${f}:${i + 1} 变量后面紧跟非 ASCII 字符：请写成 \${var}，否则旧版 bash 在 UTF-8 环境下输出乱码`);
+      });
     }
   }
 
@@ -540,6 +571,8 @@ async function checkProject(dir, opts = {}) {
             if (String(item.field).startsWith('TRIM_')) E(`wizard/${name}[${si}].items[${ii}] 字段名不得使用保留前缀 TRIM_: ${item.field}`);
             if (!String(item.field).startsWith('wizard_')) N(`向导字段 "${item.field}" 建议使用 wizard_ 前缀`);
             if (!item.label && item.type !== 'tips') W(`wizard/${name}[${si}].items[${ii}] 缺少 label`);
+            if (String(item.field) === 'wizard_port' && !mf.service_port)
+              W(`wizard/${name}[${si}].items[${ii}] 让用户填写端口，但 manifest 没有 service_port：应用不使用端口时（例如只经统一网关访问）向导不应再出现端口`);
           } else if (item.type !== 'tips') {
             E(`wizard/${name}[${si}].items[${ii}] 缺少 field`);
           }

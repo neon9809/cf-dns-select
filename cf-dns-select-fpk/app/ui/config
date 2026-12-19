@@ -8,7 +8,10 @@
       "gatewayPrefix": "/app/cf-dns-select",
       "gatewaySocket": "app.sock",
       "url": "/app/cf-dns-select",
-      "allUsers": true
+      "allUsers": false,
+      "control": {
+        "accessPerm": "readonly"
+      }
     }
   }
 }

@@ -21,38 +21,16 @@
     ]
   },
   {
-    "stepTitle": "访问方式与端口",
-    "items": [
-      {
-        "type": "tips",
-        "helpText": "本应用不映射对外端口：安装后从飞牛桌面打开，经系统统一网关访问，访问前由飞牛校验登录状态。下方端口只用于应用在本机内部监听（仅 IPv4 回环地址 127.0.0.1，不监听 IPv6），局域网访问不到。默认 8080，如与本机其他服务冲突请更换，安装时会检测占用。"
-      },
-      {
-        "type": "text",
-        "field": "wizard_port",
-        "label": "内部监听端口（100-65535）",
-        "initValue": "8080",
-        "rules": [
-          { "required": true, "message": "请填写内部监听端口" },
-          {
-            "pattern": "^([1-9]\\d{2,3}|[1-5]\\d{4}|6[0-4]\\d{3}|65[0-4]\\d{2}|655[0-2]\\d|6553[0-5])$",
-            "message": "请输入 100-65535 之间的端口号"
-          }
-        ]
-      }
-    ]
-  },
-  {
     "stepTitle": "登录与时区",
     "items": [
       {
         "type": "tips",
-        "helpText": "Dashboard 有独立的登录密码（与飞牛账号无关）。留空时，应用首次启动会自动生成随机密码，并打印在应用日志中（docker logs cf-dns-select 可查看）。"
+        "helpText": "安装后从飞牛桌面打开本应用：经系统统一网关访问（仅管理员可见，访问前由飞牛校验登录状态），应用不映射、也不监听任何端口。\nDashboard 的初始登录密码为 wwwwwwww（8 个字母 w），可直接使用，也可以在下方设置自己的密码（建议不少于 8 位）；之后随时能在「应用设置」中修改。"
       },
       {
         "type": "password",
         "field": "wizard_password",
-        "label": "Dashboard 登录密码（建议不少于 8 位）"
+        "label": "Dashboard 登录密码（留空则使用初始密码 wwwwwwww）"
       },
       {
         "type": "select",
